@@ -2,6 +2,15 @@
 
 All notable changes to **Soalth** are documented in this file.
 
+## [1.1.0] — 2026-12-27
+
+### Highlights
+- **60 FPS Native GPU Display Streaming**: Built a native Rust HTTP/2 gRPC (`EmulatorController.streamScreenshot`) streaming hub paired with a zero-copy WebGL2 `<canvas>` renderer (`SLGR` framing, O(1) watch slot shared across Display tab, Detached Popup, and Grid). Launches interactive AVDs with host GPU acceleration (`-gpu host -qt-hide-window -grpc`), routes `<2 ms` touch/scroll/keyboard/Unicode input over an on-demand SHA-1-verified `scrcpy-server v5.2` control channel, and automatically falls back to WebCodecs H.264 (`SLH2`) or raw frames when needed.
+- **DPI-Safe Detached Display Popup**: Clamps detached Display windows inside the active monitor work area across multi-monitor DPI setups, supports smooth titlebar dragging, and displays a compact live `GPU · 60 FPS · ms` telemetry pill.
+- **1-Click Native Android SDK Installer**: Pure-Rust, 8-thread, zero-Java installer pulling `cmdline-tools;latest`, `platform-tools`, and `emulator` directly from Google's `repository2-3.xml` with streaming SHA-1 verification, live speed/progress, and Cancel support from both **Workspace** and **Settings → Android SDK**.
+- **Delete All Data Wizard & Clean Lifecycle**: Replaced OS uninstall hooks with a safe **Delete All Data** modal (5 selectable data categories with space estimate and confirmation dialog) that stops active emulators without locking Soalth into shutdown state; permanent AVD deletion and native Rust system-image removal; Windows Job Object (`KILL_ON_JOB_CLOSE`) auto-reaping on exit or crash, startup orphan reconciliation, zero-crash Stop (`-no-snapshot-save`), and simplified tray `"Quit"`.
+- **Zero-Spawn Live Telemetry**: Replaced `dumpsys cpuinfo` polling with direct ADB `/proc/stat` and `/proc/meminfo` reads.
+
 ## [1.0.0] — 2026-12-26
 
 ### Highlights

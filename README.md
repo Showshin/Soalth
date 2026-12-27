@@ -5,7 +5,7 @@
 # Soalth
 
 **High-performance, minimalist Android Emulator Studio for desktop.**  
-Built with **Rust**, **Tauri 2**, and **React** — engineered for instant AVD provisioning, 8-thread native ROM downloads, reliable Windows process management, and a distraction-free workspace.
+Built with **Rust**, **Tauri 2**, and **React** — engineered for 60 FPS GPU display streaming, 1-click native Android SDK & 8-thread ROM downloads, instant AVD provisioning, and reliable Windows process management.
 
 <p>
   <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/v/release/Showshin/Soalth?style=for-the-badge&label=Release&labelColor=18181b&color=e85d3a" alt="Latest Release" /></a>
@@ -86,19 +86,19 @@ Create configured Android Virtual Devices in two focused steps: search across **
 
 ### Live Display Studio & SDK / MCP Control Center
 
-Interact with running Android devices through a bespoke matte hardware viewport with a vertical side control rail (Power, Screenshot, Rotate, Volume, Navigation, Quick Text & Deep Links), and manage SDK tools, system images, backups, and the built-in **MCP Server** from one panoramic workspace.
+Interact with running Android devices at **60 FPS** through a WebGL2-accelerated hardware viewport — docked or popped out into a DPI-aware standalone window — with `<2 ms` touch/keyboard control and a vertical side button rail, while installing the Android SDK, managing system images, backups, and the built-in **MCP Server** from one panoramic workspace.
 
 <table>
   <tr>
     <td align="center" width="50%">
       <img src="screenshots/display-studio.png" alt="Soalth Live Android Display Studio" />
       <br />
-      <sub><strong>Live Display Studio</strong> — Hardware viewport, live FPS/latency telemetry, and vertical side control rail</sub>
+      <sub><strong>Live Display Studio</strong> — 60 FPS GPU viewport, detached popup mode, live telemetry, and vertical side control rail</sub>
     </td>
     <td align="center" width="50%">
       <img src="screenshots/sdk-workspace.png" alt="Soalth Workspace — SDK and Built-in MCP Server" />
       <br />
-      <sub><strong>Workspace &amp; MCP Hub</strong> — SDK toolchain, storage recovery, and 1-click MCP client configs</sub>
+      <sub><strong>Workspace &amp; MCP Hub</strong> — 1-click native SDK installer, storage recovery, and MCP client configs</sub>
     </td>
   </tr>
 </table>
@@ -113,18 +113,20 @@ Interact with running Android devices through a bespoke matte hardware viewport 
 - **1-Click Client Config**: Copy ready-to-paste MCP configs directly from **Workspace**.
 
 ### Speed & Native Rust Core
+- **1-Click Native Android SDK Installer**: Installs `cmdline-tools;latest`, `platform-tools`, and `emulator` directly from Google's `repository2-3.xml` in pure Rust over 8 parallel threads (zero Java required) with SHA-1 verification, live progress, and Cancel support right from **Workspace** or **Settings**.
 - **8-Thread Native ROM Downloader**: Downloads official Android system images directly from Google's repository XML over 8 concurrent HTTP/1.1 Range streams (4x–8x faster than single-thread `sdkmanager`) with live `MB/s` throughput, ETA, chunk resume/retry, disk-space checks, streaming **SHA-1** verification, native ZIP extraction, and automatic `sdkmanager` fallback.
 - **Instant Native AVD Provisioning**: Generates AVD directories, `config.ini`, and `.ini` pointers directly in Rust (`<20 ms`, zero JVM startup) when the target system image is already installed.
-- **Fast XML Image Catalog**: Fetches available Android system images in ~0.3s via native Rust HTTP.
-- **Thermal-Safe Hardware Defaults**: Automatically configures optimal RAM (`3–4 GB`), hardware GPU acceleration, Quick Boot, and capped CPU core counts, with a one-click **Optimize Config** action for legacy low-RAM / GPU-off AVDs.
+- **Fast XML Image Catalog & Native Uninstall**: Fetches available Android system images in ~0.3s via native Rust HTTP and removes unused system images directly without JVM overhead.
+- **Thermal-Safe Hardware Defaults**: Automatically configures optimal RAM (`2–4 GB` by API/resolution), host GPU acceleration, Quick Boot, and capped CPU core counts, with a one-click **Optimize Config** action for legacy low-RAM / GPU-off AVDs.
 
 ### Windows Reliability & Process Control
-- **Stale Lock Recovery**: Probes `multiinstance.lock` with OS-level exclusive locking (`fs2`) and cleans unlocked stale files left behind by Windows QEMU exits before starting.
-- **Deterministic Stop & Force Stop**: Multi-stage graceful shutdown with process-tree cleanup (`taskkill /F /T`) and orphaned QEMU sweeping so unresponsive instances never get stuck.
-- **Non-Blocking Concurrency**: Per-device locking and adaptive background polling (1s during boot, 3s steady-state, 6s idle).
+- **Clean Exit & Job Object Reaping**: Assigns spawned emulators to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and cleanly stops all active instances when closing the window or choosing tray **Quit**, plus automatic orphan reconciliation on startup.
+- **Stale Lock Recovery & Crash-Free Stop**: Probes `multiinstance.lock` with OS-level exclusive locking (`fs2`), cleans unlocked stale locks before boot, detaches active display streams prior to shutdown (`-no-snapshot-save`), and sweeps unresponsive QEMU process trees cleanly.
+- **Non-Blocking Concurrency & Zero-Spawn Stats**: Per-device locking, adaptive background polling, and direct ADB `/proc/stat` + `/proc/meminfo` CPU/RAM telemetry.
+- **Delete All Data Wizard**: Selectively clear Soalth data, AVDs, caches, or logs from **Settings → Delete All Data** with space preview and confirmation while keeping the app responsive.
 
 ### Full Device Toolkit
-- **Custom Android Display Studio**: Matte hardware viewport with touch-ripple tap/swipe, host keyboard forwarding, live resolution/latency telemetry, custom FPS pills, vertical hardware button rail, and inline Text / Deep Link injection.
+- **60 FPS GPU Display Studio & Detached Popup**: Native Rust HTTP/2 gRPC (`EmulatorController`) streaming hub feeding a zero-copy WebGL2 `<canvas>` shared across the Display tab, DPI-safe Detached Popup, and Grid — with `<2 ms` touch, scroll, and full host keyboard/Unicode input over an on-demand SHA-1-verified `scrcpy-server v5.2` control channel, automatic WebCodecs H.264 / RAW fallbacks, live `GPU · 60 FPS · ms` telemetry, vertical hardware button rail, and inline Text / Deep Link injection.
 - **66 Preloaded Fingerprint Profiles**: Search, create, and delete hardware profiles plus live ADB spoofing for IMEI / IMEI2, phone number, SIM country/operator, Android ID, Wi-Fi MAC, timezone, and locale.
 - **Command Deck & Lifecycle**: Quick Boot, Cold Boot, Snapshots, Clone, `.tar.gz` Export/Import, File Explorer, Mock GPS, ADB Root / Magisk Root / Hide Root, CA cert & Proxy setup, Screen Captures, Logcat, and a local REST API ([`openapi.json`](openapi.json)).
 
@@ -146,8 +148,8 @@ Download the installer for your platform from the [Latest Release](https://githu
 
 | Layer | Technologies |
 | :--- | :--- |
-| **Core Backend** | Rust, Tauri 2, `tokio`, `reqwest` (`rustls`), `zip`, `sha1`, `quick-xml`, `rusqlite`, `actix-web`, `fs2` |
-| **Desktop UI** | React 18, TypeScript, Vite, Lucide Icons, Geist Variable |
+| **Core Backend** | Rust, Tauri 2, `tokio`, `h2` (HTTP/2 gRPC), `reqwest` (`rustls`), `zip`, `sha1`, `quick-xml`, `rusqlite`, `actix-web`, `fs2` |
+| **Desktop UI** | React 18, TypeScript, Vite, WebGL2, WebCodecs, Lucide Icons, Geist Variable |
 | **Testing** | Rust unit & integration tests (`cargo test`), Playwright end-to-end UI suite |
 
 ---
