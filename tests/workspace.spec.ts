@@ -1251,10 +1251,11 @@ test("Direct Android touch accuracy (Display Tab, Detached Popup, letterboxed bo
       expect(upEv.kind).toBe("up");
       expect(downEv.w).toBe(1080);
       expect(downEv.h).toBe(2400);
-      expect(Math.abs(downEv.x - t.expX)).toBeLessThanOrEqual(4);
-      expect(Math.abs(downEv.y - t.expY)).toBeLessThanOrEqual(4);
-      expect(Math.abs(upEv.x - t.expX)).toBeLessThanOrEqual(4);
-      expect(Math.abs(upEv.y - t.expY)).toBeLessThanOrEqual(4);
+      // 1 CSS px on a ~455px canvas maps to ~5.3 Android px on a 2400px display.
+      expect(Math.abs(downEv.x - t.expX)).toBeLessThanOrEqual(6);
+      expect(Math.abs(downEv.y - t.expY)).toBeLessThanOrEqual(6);
+      expect(Math.abs(upEv.x - t.expX)).toBeLessThanOrEqual(6);
+      expect(Math.abs(upEv.y - t.expY)).toBeLessThanOrEqual(6);
     }
 
     // 2. Force severe vertical letterboxing (140x440 CSS box with 270x600 object-fit: contain).

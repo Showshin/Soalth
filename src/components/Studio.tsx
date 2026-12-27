@@ -920,7 +920,7 @@ export function Screen({
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
-    stageRef.current?.focus();
+    stageRef.current?.focus({ preventScroll: true });
     const pt = mapPointer(e);
     if (!pt.inside) return;
     e.currentTarget.setPointerCapture(e.pointerId);
@@ -1203,7 +1203,7 @@ export function Screen({
                   }}
                   onPointerDown={(e) => {
                     if (e.button !== 0) return;
-                    stageRef.current?.focus();
+                    stageRef.current?.focus({ preventScroll: true });
                     const pt = mapPointer(e);
                     if (!pt.inside) return;
                     start.current = [pt.x, pt.y];

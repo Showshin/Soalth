@@ -3118,7 +3118,7 @@ fieldset:disabled {
   box-shadow: var(--shadow-surface);
   overflow: hidden;
   outline: none;
-  animation: panelIn 150ms var(--ease-out);
+  animation: fadeIn 140ms ease;
 }
 
 .disp-shell:fullscreen {
@@ -3141,9 +3141,9 @@ fieldset:disabled {
   display: flex;
   align-items: center;
   justify-content: space-between;
-  gap: 10px;
+  gap: 8px;
   flex-wrap: wrap;
-  padding: 9px 14px;
+  padding: 8px 12px;
   background: var(--bg-sidebar);
   border-bottom: 1px solid var(--border);
 }
@@ -3152,7 +3152,7 @@ fieldset:disabled {
 .disp-bar-right {
   display: flex;
   align-items: center;
-  gap: 7px;
+  gap: 5px;
   flex-wrap: wrap;
 }
 
@@ -3198,7 +3198,8 @@ fieldset:disabled {
   font-family: var(--font-mono);
   font-size: 11px;
   color: var(--text-secondary);
-  padding: 2.5px 7px;
+  padding: 2px 6px;
+  white-space: nowrap;
   border-radius: var(--radius-xs);
   background: var(--bg-root);
   border: 1px solid var(--border-subtle);
