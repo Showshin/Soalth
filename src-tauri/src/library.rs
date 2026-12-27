@@ -31,19 +31,98 @@ pub fn root() -> Res<PathBuf> {
 pub fn pointer(name: &str) -> Res<PathBuf> {
     Ok(root()?.join(format!("{name}.ini")))
 }
+/// Read the `path=` target from an Android AVD `.ini` pointer file.
+pub fn pointer_target(pointer_path: &Path) -> Option<PathBuf> {
+    let data = fs::read_to_string(pointer_path).ok()?;
+    data.lines()
+        .find_map(|line| line.strip_prefix("path="))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(PathBuf::from)
+}
+
+/// Remove a stale/dangling `soalth_*.ini` pointer file if it is malformed, points to a
+/// non-existent directory, or points inside `devices_dir` to a broken folder without `config.ini`.
+/// Never deletes pointers to live valid AVDs (including ones owned by another library).
+pub fn cleanup_dangling_pointer(pointer_path: &Path, devices_dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(pointer_path) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_file() {
+        return false;
+    }
+    let should_remove = match pointer_target(pointer_path) {
+        None => true,
+        Some(target) => {
+            if !target.exists() {
+                true
+            } else {
+                let in_our_library = target.starts_with(devices_dir)
+                    || fs::canonicalize(&target)
+                        .ok()
+                        .zip(fs::canonicalize(devices_dir).ok())
+                        .is_some_and(|(t, d)| t.starts_with(d));
+                in_our_library && !target.join("config.ini").is_file()
+            }
+        }
+    };
+    if should_remove {
+        fs::remove_file(pointer_path).is_ok()
+    } else {
+        false
+    }
+}
+
+/// Remove an unmanaged, incomplete/corrupt device directory (missing `config.ini`) if it is
+/// not actively locked by any running emulator process. Never removes valid AVDs with `config.ini`.
+pub fn cleanup_broken_orphan_dir(dir: &Path) -> bool {
+    let Ok(meta) = fs::symlink_metadata(dir) else {
+        return false;
+    };
+    if meta.file_type().is_symlink() || !meta.is_dir() || dir.join("config.ini").is_file() {
+        return false;
+    }
+    if let Ok(entries) = fs::read_dir(dir) {
+        for entry in entries.flatten() {
+            if entry.file_name().to_string_lossy().ends_with(".lock")
+                && check_or_clean_lock(&entry.path()).is_err()
+            {
+                return false;
+            }
+        }
+    }
+    remove_dir_retry(dir).is_ok()
+}
+
 pub fn available(s: &DeviceStore, name: &str) -> Res<String> {
     let id = avd_manager::sanitize_id(name.trim());
     if !valid(&id) {
         return Err("Invalid name".into());
     }
-    if s.list()?.iter().any(|d| d.id == id)
-        || s.devices_dir.join(&id).try_exists().map_err(error)?
-        || pointer(&format!("soalth_{id}"))?
-            .try_exists()
-            .map_err(error)?
-    {
+    if s.list()?.iter().any(|d| d.id == id) {
         return Err(format!("Already exists: {id}"));
     }
+
+    let dir = s.devices_dir.join(&id);
+    if dir.try_exists().map_err(error)? {
+        // Auto-clean empty/corrupt leftover folders (no config.ini) left after external uninstallers.
+        cleanup_broken_orphan_dir(&dir);
+        if dir.try_exists().map_err(error)? {
+            return Err(format!(
+                "Already exists: {id} (folder found on disk — restart Soalth or manage it in Storage)"
+            ));
+        }
+    }
+
+    let ptr = pointer(&format!("soalth_{id}"))?;
+    if ptr.try_exists().map_err(error)? {
+        // Auto-clean dangling `~/.android/avd/soalth_<id>.ini` pointers whose AVD folder was deleted.
+        cleanup_dangling_pointer(&ptr, &s.devices_dir);
+        if ptr.try_exists().map_err(error)? {
+            return Err(format!("Already exists: {id}"));
+        }
+    }
+
     Ok(id)
 }
 

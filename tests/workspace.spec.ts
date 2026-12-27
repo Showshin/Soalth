@@ -1055,5 +1055,297 @@ test("Live 60 FPS Host GPU stream (SLGR): Display tab and Detached Popup telemet
   }
 });
 
+test("Direct Android touch accuracy (Display Tab, Detached Popup, letterboxed box), strict FIFO order, and honest input RTT", async ({
+  page,
+}) => {
+  const dispW = 270;
+  const dispH = 600;
+  const natW = 1080;
+  const natH = 2400;
+  const pixelBytes = dispW * dispH * 4;
+
+  // Build an SLGR frame with visible Android home grid & bottom dock icons for visual inspection.
+  const pkt = Buffer.allocUnsafe(24 + pixelBytes);
+  pkt.write("SLGR", 0, "ascii");
+  pkt.writeUInt32LE(natW, 4);
+  pkt.writeUInt32LE(natH, 8);
+  pkt.writeUInt32LE(dispW, 12);
+  pkt.writeUInt32LE(dispH, 16);
+  pkt.writeUInt32LE(pixelBytes, 20);
+  let p = 24;
+  for (let y = 0; y < dispH; y++) {
+    const isStatus = y < 24;
+    const isDock = y >= Math.round(dispH * 0.88) && y <= Math.round(dispH * 0.96);
+    const isCenterTarget = Math.abs(y - dispH / 2) < 18;
+    for (let x = 0; x < dispW; x++) {
+      let r = 24,
+        g = 28,
+        b = 36;
+      if (isStatus) {
+        r = 12;
+        g = 14;
+        b = 18;
+      } else if (isDock && Math.abs(x - dispW / 2) < 22) {
+        r = 232;
+        g = 93;
+        b = 58;
+      } else if (isCenterTarget && Math.abs(x - dispW / 2) < 18) {
+        r = 66;
+        g = 184;
+        b = 131;
+      }
+      pkt[p++] = r;
+      pkt[p++] = g;
+      pkt[p++] = b;
+      pkt[p++] = 255;
+    }
+  }
+
+  const receivedInputs: string[] = [];
+  let simulatedInputDelayMs = 0;
+  const activeTimers = new Set<ReturnType<typeof setInterval>>();
+
+  const server = http.createServer((req, res) => {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Expose-Headers": "X-Input-Engine",
+      });
+      res.end();
+      return;
+    }
+    if (req.method === "POST" && req.url?.startsWith("/input/")) {
+      const chunks: Buffer[] = [];
+      req.on("data", (c) => chunks.push(c));
+      req.on("end", () => {
+        const cmd = Buffer.concat(chunks).toString("utf8").trim();
+        receivedInputs.push(cmd);
+        const finish = () => {
+          res.writeHead(200, {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "X-Input-Engine",
+            "X-Input-Engine": "grpc",
+            "Content-Length": "2",
+          });
+          res.end("OK");
+        };
+        if (simulatedInputDelayMs > 0) {
+          setTimeout(finish, simulatedInputDelayMs);
+        } else {
+          finish();
+        }
+      });
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    });
+    res.write(pkt);
+    const timer = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(timer);
+        activeTimers.delete(timer);
+        return;
+      }
+      res.write(pkt);
+    }, 50);
+    activeTimers.add(timer);
+    req.on("close", () => {
+      clearInterval(timer);
+      activeTimers.delete(timer);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const streamPort = typeof addr === "object" && addr ? addr.port : 0;
+  const streamUrl = `http://127.0.0.1:${streamPort}`;
+
+  const parseTouch = (cmd: string) => {
+    const parts = cmd.split(/\s+/);
+    return {
+      kind: parts[0],
+      x: Number(parts[1]),
+      y: Number(parts[2]),
+      w: Number(parts[3]),
+      h: Number(parts[4]),
+    };
+  };
+
+  try {
+    await page.addInitScript((url) => {
+      (window as any).__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args: any = {}) => {
+          if (cmd === "list_devices")
+            return [
+              {
+                id: "pixel_touch",
+                display_name: "Pixel_9_Pro",
+                status: "running",
+                port: 5554,
+                api_level: 35,
+                profile: "Pixel 9 Pro",
+              },
+            ];
+          if (cmd === "get_config")
+            return {
+              default_abi: "x86_64",
+              default_tag: "google_apis_playstore",
+              default_api_level: 35,
+              api_server_port: 8742,
+              api_token: "slt_touch_test",
+            };
+          if (cmd === "list_profiles") return [];
+          if (cmd === "studio" && args.op === "stream_info")
+            return { url, token: "touch_tok_1" };
+          if (cmd === "studio" && args.op === "stats")
+            return { cpu: 12, ram: 1200, total: 3072 };
+          if (cmd === "studio" && args.op === "resources")
+            return { ram_mb: 3072, cpu_cores: 4, gpu_mode: "host", gpu_enabled: true };
+          if (cmd === "studio" && args.op === "info")
+            return {
+              sdk: "/sdk",
+              ready: true,
+              cli: true,
+              adb: true,
+              emulator: true,
+              abi: "x86_64",
+              free_bytes: 50_000_000_000,
+            };
+          return null;
+        },
+      };
+    }, streamUrl);
+
+    // 1. Open Display Tab and click exact positions: top-left (10%, 10%), center (50%, 50%), dock (50%, 92%).
+    await page.setViewportSize({ width: 1200, height: 760 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Devices" }).click();
+    await page.locator(".device-card").filter({ hasText: "Pixel_9_Pro" }).click();
+    await page.getByRole("button", { name: "Display", exact: true }).click();
+    const canvas = page.locator(".disp-chassis canvas");
+    await expect(canvas).toBeVisible();
+    await expect(page.locator(".disp-bar")).toContainText("1080 × 2400 · Portrait");
+
+    const box = (await canvas.boundingBox())!;
+    expect(box.width).toBeGreaterThan(150);
+    expect(box.height).toBeGreaterThan(350);
+
+    const targets = [
+      { fx: 0.1, fy: 0.1, expX: Math.round(0.1 * 1079), expY: Math.round(0.1 * 2399) },
+      { fx: 0.5, fy: 0.5, expX: Math.round(0.5 * 1079), expY: Math.round(0.5 * 2399) },
+      { fx: 0.5, fy: 0.92, expX: Math.round(0.5 * 1079), expY: Math.round(0.92 * 2399) },
+    ];
+
+    for (const t of targets) {
+      receivedInputs.length = 0;
+      await page.mouse.click(box.x + box.width * t.fx, box.y + box.height * t.fy);
+      await expect.poll(() => receivedInputs.length).toBeGreaterThanOrEqual(2);
+      const downEv = parseTouch(receivedInputs[0]);
+      const upEv = parseTouch(receivedInputs[receivedInputs.length - 1]);
+      expect(downEv.kind).toBe("down");
+      expect(upEv.kind).toBe("up");
+      expect(downEv.w).toBe(1080);
+      expect(downEv.h).toBe(2400);
+      expect(Math.abs(downEv.x - t.expX)).toBeLessThanOrEqual(4);
+      expect(Math.abs(downEv.y - t.expY)).toBeLessThanOrEqual(4);
+      expect(Math.abs(upEv.x - t.expX)).toBeLessThanOrEqual(4);
+      expect(Math.abs(upEv.y - t.expY)).toBeLessThanOrEqual(4);
+    }
+
+    // 2. Force severe vertical letterboxing (140x440 CSS box with 270x600 object-fit: contain).
+    // Painted media is 140x311.11 centered vertically => 64.44px black bar at top & bottom.
+    await page.evaluate(() => {
+      const c = document.querySelector(".disp-chassis canvas") as HTMLCanvasElement;
+      c.style.aspectRatio = "auto";
+      c.style.width = "140px";
+      c.style.height = "440px";
+      c.style.maxHeight = "440px";
+    });
+    const lbBox = (await canvas.boundingBox())!;
+    const mediaH = lbBox.width / (dispW / dispH); // 311.11px
+    const barTop = (lbBox.height - mediaH) / 2; // 64.44px
+
+    // Clicking in the top black letterbox bar must NOT fire a bogus Android touch.
+    receivedInputs.length = 0;
+    await page.mouse.click(lbBox.x + lbBox.width * 0.5, lbBox.y + 15);
+    await page.waitForTimeout(100);
+    expect(receivedInputs.length).toBe(0);
+
+    // Clicking the bottom dock icon (fy = 0.92 inside the painted screen) must hit y ≈ 2207, NOT ~1912!
+    receivedInputs.length = 0;
+    await page.mouse.click(lbBox.x + lbBox.width * 0.5, lbBox.y + barTop + mediaH * 0.92);
+    await expect.poll(() => receivedInputs.length).toBeGreaterThanOrEqual(2);
+    const lbDown = parseTouch(receivedInputs[0]);
+    expect(Math.abs(lbDown.x - 540)).toBeLessThanOrEqual(8);
+    expect(Math.abs(lbDown.y - Math.round(0.92 * 2399))).toBeLessThanOrEqual(8);
+
+    // Restore aspect ratio for screenshot + drag + honest RTT latency check.
+    await page.evaluate(() => {
+      const c = document.querySelector(".disp-chassis canvas") as HTMLCanvasElement;
+      c.style.width = "";
+      c.style.height = "";
+      c.style.maxHeight = "";
+      c.style.aspectRatio = "1080 / 2400";
+    });
+    const cleanBox = (await canvas.boundingBox())!;
+
+    // 3. Real drag gesture must arrive in strict FIFO order (down -> move(s) -> up).
+    receivedInputs.length = 0;
+    await page.mouse.move(cleanBox.x + cleanBox.width * 0.5, cleanBox.y + cleanBox.height * 0.8);
+    await page.mouse.down();
+    await page.mouse.move(cleanBox.x + cleanBox.width * 0.5, cleanBox.y + cleanBox.height * 0.5, {
+      steps: 4,
+    });
+    await page.mouse.move(cleanBox.x + cleanBox.width * 0.5, cleanBox.y + cleanBox.height * 0.25, {
+      steps: 4,
+    });
+    await page.mouse.up();
+    await expect.poll(() => receivedInputs.some((c) => c.startsWith("up "))).toBe(true);
+    expect(receivedInputs[0].startsWith("down ")).toBe(true);
+    expect(receivedInputs[receivedInputs.length - 1].startsWith("up ")).toBe(true);
+    const dragStart = parseTouch(receivedInputs[0]);
+    const dragEnd = parseTouch(receivedInputs[receivedInputs.length - 1]);
+    expect(dragStart.y).toBeGreaterThan(dragEnd.y + 800);
+
+    // 4. Honest latency check: inject 28ms backend delay -> telemetry chip MUST report >= 22ms (never fake 4ms).
+    simulatedInputDelayMs = 28;
+    receivedInputs.length = 0;
+    await page.mouse.click(cleanBox.x + cleanBox.width * 0.5, cleanBox.y + cleanBox.height * 0.5);
+    await expect
+      .poll(async () => {
+        const txt = (await page.locator('[data-latency-kind="input"]').textContent()) || "";
+        return Number(txt.match(/(\d+)/)?.[1] || 0);
+      })
+      .toBeGreaterThanOrEqual(22);
+    await page.screenshot({ path: ".test-results/display-touch-accuracy-tab.png" });
+
+    // 5. Detached Display Popup: verify exact click accuracy at wide viewport + honest telemetry!
+    simulatedInputDelayMs = 0;
+    await page.setViewportSize({ width: 640, height: 560 });
+    await page.goto("/?window=display&id=pixel_touch&name=Pixel_9_Pro&port=5554");
+    const popupCanvas = page.locator(".disp-chassis canvas");
+    await expect(popupCanvas).toBeVisible();
+    const pbox = (await popupCanvas.boundingBox())!;
+
+    receivedInputs.length = 0;
+    await page.mouse.click(pbox.x + pbox.width * 0.5, pbox.y + pbox.height * 0.92);
+    await expect.poll(() => receivedInputs.length).toBeGreaterThanOrEqual(2);
+    const pDown = parseTouch(receivedInputs[0]);
+    expect(Math.abs(pDown.x - 540)).toBeLessThanOrEqual(5);
+    expect(Math.abs(pDown.y - Math.round(0.92 * 2399))).toBeLessThanOrEqual(5);
+    await expect(page.locator(".dw-telemetry.gpu")).toContainText(/Touch \d+ms/);
+    await page.screenshot({ path: ".test-results/display-touch-accuracy-popup.png" });
+  } finally {
+    for (const t of activeTimers) clearInterval(t);
+    server.close();
+  }
+});
+
+
 
 

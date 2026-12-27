@@ -45,6 +45,7 @@ import {
 } from "lucide-react";
 import { notify, gb, task, studio, Preferences, parseNumericIni } from "../workspace";
 import { GpuFramePresenter } from "../lib/gpuCanvas";
+import { mapClientPointToDevice } from "../lib/touchMap";
 import type { Device } from "./DeviceCard";
 
 export type StreamEngine = "gpu" | "h264" | "raw" | "png";
@@ -53,6 +54,8 @@ export type StreamTelemetry = {
   fps: number | null;
   idle: boolean;
   latencyMs: number | null;
+  latencyKind: "input" | "frame" | null;
+  inputEngine: string | null;
   dims: { w: number; h: number } | null;
   reconnecting: boolean;
   live: boolean;
@@ -110,6 +113,8 @@ export function Screen({
   const [sending, setSending] = useState(false);
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [inputLatencyMs, setInputLatencyMs] = useState<number | null>(null);
+  const [inputEngine, setInputEngine] = useState<string | null>(null);
   const [liveFps, setLiveFps] = useState<number | null>(null);
   const [streamIdle, setStreamIdle] = useState(false);
   const [engine, setEngine] = useState<StreamEngine | null>(null);
@@ -120,7 +125,16 @@ export function Screen({
   const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
 
   const stageRef = useRef<HTMLDivElement>(null);
+  const chassisRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const streamEndpointRef = useRef<{ url: string; token: string } | null>(null);
+  const inputQueueRef = useRef<
+    Array<{ cmd: string; reportErr?: boolean; measure?: boolean }>
+  >([]);
+  const pendingMoveRef = useRef<string | null>(null);
+  const inputPumpActiveRef = useRef(false);
+  const activeDeviceIdRef = useRef(id);
+  activeDeviceIdRef.current = id;
   const onTelemetryRef = useRef(onTelemetry);
   onTelemetryRef.current = onTelemetry;
   const angle = useRef(0);
@@ -134,11 +148,18 @@ export function Screen({
   // Primary path: Host GPU gRPC 60 FPS (`SLGR`) -> tuned scrcpy v5.2 H.264 (`SLH2`) ->
   // direct ADB raw (`SLTH`) -> PNG polling fallback, rendered via zero-copy WebGL2 GPU texture.
   useEffect(() => {
+    streamEndpointRef.current = null;
+    inputQueueRef.current = [];
+    pendingMoveRef.current = null;
+    dimsRef.current = null;
+    setDims(null);
     setUseFallbackPng(false);
     setStreamReady(false);
     setStreamError("");
     setLiveFps(null);
     setLatencyMs(null);
+    setInputLatencyMs(null);
+    setInputEngine(null);
     setStreamIdle(false);
     setEngine(null);
     setReconnecting(false);
@@ -345,9 +366,11 @@ export function Screen({
       }
       if (cancelled) return;
       if (!info || !info.url || !info.token) {
+        streamEndpointRef.current = null;
         setUseFallbackPng(true);
         return;
       }
+      streamEndpointRef.current = { url: info.url, token: info.token };
 
       const hasWebCodecs =
         typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
@@ -661,23 +684,163 @@ export function Screen({
   const isLive = useFallbackPng ? !!frame : streamReady;
   const error = useFallbackPng ? pngError : streamError;
 
+  const shownLatencyMs = inputLatencyMs ?? latencyMs;
+  const shownLatencyKind: "input" | "frame" | null =
+    inputLatencyMs !== null ? "input" : latencyMs !== null ? "frame" : null;
+
   useEffect(() => {
     onTelemetryRef.current?.({
       engine: useFallbackPng ? "png" : engine,
       fps: liveFps,
       idle: streamIdle,
-      latencyMs,
+      latencyMs: shownLatencyMs,
+      latencyKind: shownLatencyKind,
+      inputEngine,
       dims,
       reconnecting,
       live: isLive && !paused,
     });
-  }, [engine, useFallbackPng, liveFps, streamIdle, latencyMs, dims, reconnecting, isLive, paused]);
+  }, [
+    engine,
+    useFallbackPng,
+    liveFps,
+    streamIdle,
+    shownLatencyMs,
+    shownLatencyKind,
+    inputEngine,
+    dims,
+    reconnecting,
+    isLive,
+    paused,
+  ]);
 
-  const sendInput = (cmd: string) =>
-    studio("input", id, cmd).catch((e) => notify(e, "error"));
+  const dispatchInputNow = async (
+    targetId: string,
+    cmd: string,
+  ): Promise<string | null> => {
+    const ep = streamEndpointRef.current;
+    if (ep) {
+      try {
+        const res = await fetch(
+          `${ep.url}/input/${encodeURIComponent(targetId)}?token=${encodeURIComponent(ep.token)}`,
+          {
+            method: "POST",
+            body: cmd,
+          },
+        );
+        if (res.ok) {
+          return res.headers.get("X-Input-Engine") || "direct";
+        }
+        if (res.status === 400) {
+          throw new Error((await res.text()) || "Invalid input");
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === "Invalid input") {
+          throw err;
+        }
+        // Fall through to Tauri IPC if loopback HTTP server restarted or is unavailable.
+      }
+    }
+    await studio("input", targetId, cmd);
+    return "ipc";
+  };
 
-  const sendTouchQuiet = (cmd: string) => {
-    studio("input", id, cmd).catch(() => {});
+  const pumpInputQueue = async () => {
+    if (inputPumpActiveRef.current) return;
+    inputPumpActiveRef.current = true;
+    try {
+      while (true) {
+        let item = inputQueueRef.current.shift();
+        if (!item && pendingMoveRef.current !== null) {
+          item = { cmd: pendingMoveRef.current, measure: false };
+          pendingMoveRef.current = null;
+        }
+        if (!item) break;
+        const targetId = activeDeviceIdRef.current;
+        const t0 = performance.now();
+        try {
+          const eng = await dispatchInputNow(targetId, item.cmd);
+          if (item.measure && activeDeviceIdRef.current === targetId) {
+            const rtt = Math.max(1, Math.round(performance.now() - t0));
+            setInputLatencyMs(rtt);
+            if (eng) setInputEngine(eng);
+          }
+        } catch (e) {
+          if (item.reportErr) notify(e, "error");
+        }
+      }
+    } finally {
+      inputPumpActiveRef.current = false;
+      if (inputQueueRef.current.length > 0 || pendingMoveRef.current !== null) {
+        void pumpInputQueue();
+      }
+    }
+  };
+
+  const enqueueInput = (
+    kind: "down" | "move" | "up" | "scroll" | "key" | "tap",
+    cmd: string,
+    reportErr = false,
+  ) => {
+    if (kind === "move") {
+      // Latest-move coalescing: never build backlog during fast drags.
+      pendingMoveRef.current = cmd;
+      void pumpInputQueue();
+      return;
+    }
+    if (kind === "down") {
+      // Drop any orphaned move from a cancelled drag before starting a fresh contact.
+      pendingMoveRef.current = null;
+      inputQueueRef.current.push({ cmd, reportErr, measure: true });
+    } else if (kind === "up") {
+      // Flush final drag position strictly BEFORE finger-up so drags never lose their endpoint.
+      if (pendingMoveRef.current !== null) {
+        inputQueueRef.current.push({
+          cmd: pendingMoveRef.current,
+          reportErr: false,
+          measure: false,
+        });
+        pendingMoveRef.current = null;
+      }
+      inputQueueRef.current.push({ cmd, reportErr, measure: true });
+    } else {
+      inputQueueRef.current.push({
+        cmd,
+        reportErr,
+        measure: kind !== "scroll",
+      });
+    }
+    void pumpInputQueue();
+  };
+
+  const sendInput = (cmd: string) => enqueueInput("key", cmd, true);
+
+  const sendTextFast = async (raw: string) => {
+    const targetId = activeDeviceIdRef.current;
+    const ep = streamEndpointRef.current;
+    const t0 = performance.now();
+    if (ep) {
+      try {
+        const res = await fetch(
+          `${ep.url}/text/${encodeURIComponent(targetId)}?token=${encodeURIComponent(ep.token)}`,
+          {
+            method: "POST",
+            body: raw,
+          },
+        );
+        if (res.ok) {
+          const rtt = Math.max(1, Math.round(performance.now() - t0));
+          setInputLatencyMs(rtt);
+          const eng = res.headers.get("X-Input-Engine");
+          if (eng) setInputEngine(eng);
+          return;
+        }
+      } catch {
+        // Fall through to Tauri IPC.
+      }
+    }
+    await studio("input_text", targetId, raw);
+    setInputLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
   };
 
   const takeShot = async () => {
@@ -704,7 +867,7 @@ export function Screen({
     setSending(true);
     try {
       if (inputMode === "text") {
-        await studio("input_text", id, val);
+        await sendTextFast(val);
         notify("Sent text to device", "success");
       } else {
         await studio("open_url", id, val);
@@ -718,53 +881,63 @@ export function Screen({
     }
   };
 
-  const point = (e: React.PointerEvent<HTMLElement> | React.WheelEvent<HTMLElement>) => {
+  const mapPointer = (e: React.PointerEvent<HTMLElement> | React.WheelEvent<HTMLElement>) => {
     const el = e.currentTarget;
-    const r = el.getBoundingClientRect();
-    const natW =
-      dimsRef.current?.w ||
-      (el instanceof HTMLImageElement ? el.naturalWidth : 0) ||
-      (el instanceof HTMLCanvasElement ? el.width : 0) ||
-      Math.round(r.width) ||
-      1;
-    const natH =
-      dimsRef.current?.h ||
-      (el instanceof HTMLImageElement ? el.naturalHeight : 0) ||
-      (el instanceof HTMLCanvasElement ? el.height : 0) ||
-      Math.round(r.height) ||
-      1;
-    return [
-      Math.max(0, Math.min(natW, Math.round(((e.clientX - r.left) * natW) / Math.max(1, r.width)))),
-      Math.max(0, Math.min(natH, Math.round(((e.clientY - r.top) * natH) / Math.max(1, r.height)))),
-      Math.round(natW),
-      Math.round(natH),
-    ] as const;
+    const rect = el.getBoundingClientRect();
+    const mediaW =
+      el instanceof HTMLCanvasElement
+        ? el.width
+        : el instanceof HTMLImageElement
+          ? el.naturalWidth
+          : 0;
+    const mediaH =
+      el instanceof HTMLCanvasElement
+        ? el.height
+        : el instanceof HTMLImageElement
+          ? el.naturalHeight
+          : 0;
+    const targetW = dimsRef.current?.w || mediaW || Math.round(rect.width) || 1;
+    const targetH = dimsRef.current?.h || mediaH || Math.round(rect.height) || 1;
+    return mapClientPointToDevice(
+      e.clientX,
+      e.clientY,
+      rect,
+      mediaW || targetW,
+      mediaH || targetH,
+      targetW,
+      targetH,
+    );
+  };
+
+  const placeRipple = (clientX: number, clientY: number, fallbackRect: DOMRect) => {
+    const hostRect = chassisRef.current?.getBoundingClientRect() ?? fallbackRect;
+    setRipple({
+      x: clientX - hostRect.left,
+      y: clientY - hostRect.top,
+      key: Date.now(),
+    });
   };
 
   const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (e.button !== 0) return;
     stageRef.current?.focus();
+    const pt = mapPointer(e);
+    if (!pt.inside) return;
     e.currentTarget.setPointerCapture(e.pointerId);
-    const [x, y, w, h] = point(e);
-    start.current = [x, y];
+    start.current = [pt.x, pt.y];
     dragging.current = true;
     lastMoveAt.current = performance.now();
-    const rect = e.currentTarget.getBoundingClientRect();
-    setRipple({
-      x: e.clientX - rect.left,
-      y: e.clientY - rect.top,
-      key: Date.now(),
-    });
-    sendTouchQuiet(`down ${x} ${y} ${w} ${h}`);
+    placeRipple(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
+    enqueueInput("down", `down ${pt.x} ${pt.y} ${pt.w} ${pt.h}`);
   };
 
   const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
     if (!dragging.current) return;
     const now = performance.now();
-    if (now - lastMoveAt.current < 16) return;
+    if (now - lastMoveAt.current < 8) return;
     lastMoveAt.current = now;
-    const [x, y, w, h] = point(e);
-    sendTouchQuiet(`move ${x} ${y} ${w} ${h}`);
+    const pt = mapPointer(e);
+    enqueueInput("move", `move ${pt.x} ${pt.y} ${pt.w} ${pt.h}`);
   };
 
   const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
@@ -773,31 +946,32 @@ export function Screen({
     try {
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {}
-    const [x, y, w, h] = point(e);
+    const pt = mapPointer(e);
     const [ax, ay] = start.current;
-    sendTouchQuiet(`up ${x} ${y} ${w} ${h} ${ax} ${ay}`);
+    enqueueInput("up", `up ${pt.x} ${pt.y} ${pt.w} ${pt.h} ${ax} ${ay}`);
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLElement>) => {
     if (!isLive) return;
     const now = performance.now();
-    const [x, y, w, h] = point(e);
+    const pt = mapPointer(e);
+    if (!pt.inside) return;
     if (!useFallbackPng) {
       if (now - lastWheelAt.current < 16) return;
       lastWheelAt.current = now;
       const hs = e.deltaX === 0 ? 0 : e.deltaX > 0 ? -0.5 : 0.5;
       const vs = e.deltaY === 0 ? 0 : e.deltaY > 0 ? -0.5 : 0.5;
-      sendTouchQuiet(`scroll ${x} ${y} ${w} ${h} ${hs} ${vs}`);
+      enqueueInput("scroll", `scroll ${pt.x} ${pt.y} ${pt.w} ${pt.h} ${hs} ${vs}`);
       return;
     }
     if (now - lastWheelAt.current < 90) return;
     lastWheelAt.current = now;
-    const delta = Math.round(Math.min(h * 0.25, Math.max(120, Math.abs(e.deltaY) * 2.4)));
+    const delta = Math.round(Math.min(pt.h * 0.25, Math.max(120, Math.abs(e.deltaY) * 2.4)));
     const y2 =
       e.deltaY > 0
-        ? Math.max(20, y - delta)
-        : Math.min(h - 20, y + delta);
-    sendTouchQuiet(`swipe ${x} ${y} ${x} ${y2} 110`);
+        ? Math.max(20, pt.y - delta)
+        : Math.min(pt.h - 20, pt.y + delta);
+    enqueueInput("scroll", `swipe ${pt.x} ${pt.y} ${pt.x} ${y2} 110`);
   };
 
   const dispatchKey = (e: KeyboardEvent | React.KeyboardEvent) => {
@@ -818,7 +992,7 @@ export function Screen({
         .then((txt) => {
           const clean = txt.replace(/[\r\n]+/g, " ");
           if (clean) {
-            studio("input_text", id, clean).catch((err) => notify(err, "error"));
+            sendTextFast(clean).catch((err) => notify(err, "error"));
           }
         })
         .catch(() => {});
@@ -853,7 +1027,7 @@ export function Screen({
       const ch = e.key.charCodeAt(0);
       if (ch >= 0x21 && ch !== 0x7f) {
         e.preventDefault();
-        studio("input_text", id, e.key).catch((err) => notify(err, "error"));
+        sendTextFast(e.key).catch((err) => notify(err, "error"));
       }
     }
   };
@@ -874,6 +1048,13 @@ export function Screen({
       : "Portrait"
     : null;
   const iconOnlyRail = compact || detached;
+  const mediaAspectStyle = dims
+    ? { aspectRatio: `${dims.w} / ${dims.h}` }
+    : undefined;
+  const latencyTooltip =
+    shownLatencyKind === "input"
+      ? `Measured input round-trip: ${shownLatencyMs} ms${inputEngine ? ` (${inputEngine})` : ""}`
+      : `Frame paint latency: ${shownLatencyMs} ms (click screen to measure real input RTT)`;
 
   return (
     <div
@@ -922,8 +1103,16 @@ export function Screen({
                 {streamIdle ? "Idle" : `${liveFps} FPS`}
               </span>
             )}
-            {latencyMs !== null && !paused && isLive && (
-              <span className="disp-meta-chip">{latencyMs} ms</span>
+            {shownLatencyMs !== null && !paused && isLive && (
+              <span
+                className="disp-meta-chip"
+                data-latency-kind={shownLatencyKind || undefined}
+                title={latencyTooltip}
+              >
+                {shownLatencyKind === "input"
+                  ? `Touch ${shownLatencyMs} ms`
+                  : `${shownLatencyMs} ms`}
+              </span>
             )}
             {port ? (
               <span className="disp-meta-chip">emulator-{port}</span>
@@ -993,11 +1182,12 @@ export function Screen({
                 <span>Connecting to Android display…</span>
               </div>
             ) : (
-              <div className="disp-chassis">
+              <div ref={chassisRef} className="disp-chassis">
                 <img
                   draggable={false}
                   alt={id}
                   src={"data:image/png;base64," + frame}
+                  style={mediaAspectStyle}
                   onLoad={(e) => {
                     const el = e.currentTarget;
                     if (
@@ -1012,23 +1202,29 @@ export function Screen({
                     }
                   }}
                   onPointerDown={(e) => {
+                    if (e.button !== 0) return;
                     stageRef.current?.focus();
-                    const [px, py] = point(e);
-                    start.current = [px, py];
-                    const rect = e.currentTarget.getBoundingClientRect();
-                    setRipple({
-                      x: e.clientX - rect.left,
-                      y: e.clientY - rect.top,
-                      key: Date.now(),
-                    });
+                    const pt = mapPointer(e);
+                    if (!pt.inside) return;
+                    start.current = [pt.x, pt.y];
+                    dragging.current = true;
+                    placeRipple(
+                      e.clientX,
+                      e.clientY,
+                      e.currentTarget.getBoundingClientRect(),
+                    );
                   }}
                   onPointerUp={(e) => {
-                    const [x, y] = point(e),
-                      [a, b] = start.current;
-                    sendInput(
-                      Math.hypot(x - a, y - b) < 15
-                        ? "tap " + x + " " + y
-                        : ["swipe", a, b, x, y, 240].join(" "),
+                    if (!dragging.current) return;
+                    dragging.current = false;
+                    const pt = mapPointer(e);
+                    const [a, b] = start.current;
+                    enqueueInput(
+                      "tap",
+                      Math.hypot(pt.x - a, pt.y - b) < 15
+                        ? `tap ${pt.x} ${pt.y} ${pt.w} ${pt.h}`
+                        : `swipe ${a} ${b} ${pt.x} ${pt.y} 240`,
+                      true,
                     );
                   }}
                   onWheel={handleWheel}
@@ -1052,12 +1248,14 @@ export function Screen({
                 </div>
               )}
               <div
+                ref={chassisRef}
                 className="disp-chassis"
                 style={streamReady ? undefined : { display: "none" }}
               >
                 <canvas
                   ref={canvasRef}
                   aria-label={id}
+                  style={mediaAspectStyle}
                   onPointerDown={handleCanvasPointerDown}
                   onPointerMove={handleCanvasPointerMove}
                   onPointerUp={handleCanvasPointerUp}

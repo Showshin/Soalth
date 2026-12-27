@@ -66,7 +66,7 @@ try {
   assert.equal((await get("devices", "invalid")).ok, false);
   assert.equal(
     (await (await get("openapi.json")).json()).info.version,
-    "1.1.0",
+    "1.2.0",
   );
   assert.equal((await (await get("profiles")).json()).length, 66);
   assert.ok((await readdir(join(home, "devices"))).includes("library.sqlite"));

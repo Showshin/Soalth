@@ -407,6 +407,28 @@ fn cancel_test_lock() -> &'static tokio::sync::RwLock<()> {
     LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
 }
 
+struct AvdHomeGuard {
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl AvdHomeGuard {
+    fn set(path: &std::path::Path) -> Self {
+        static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+        let lock = LOCK
+            .get_or_init(|| std::sync::Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        std::env::set_var("ANDROID_AVD_HOME", path);
+        Self { _lock: lock }
+    }
+}
+
+impl Drop for AvdHomeGuard {
+    fn drop(&mut self) {
+        std::env::remove_var("ANDROID_AVD_HOME");
+    }
+}
+
 #[actix_web::test]
 async fn rest_contract() {
     use actix_web::{test, web, App};
@@ -674,7 +696,7 @@ fn native_avd_creation_is_instant_and_writes_optimal_config() {
     // Point ANDROID_AVD_HOME to tmp so we don't touch the user's real ~/.android/avd
     let avd_home = tmp.path().join("avd_home");
     fs::create_dir_all(&avd_home).unwrap();
-    std::env::set_var("ANDROID_AVD_HOME", &avd_home);
+    let _avd_guard = AvdHomeGuard::set(&avd_home);
 
     let hw = avd_manager::HardwareOptions {
         ram_mb: Some(4096),
@@ -709,7 +731,6 @@ fn native_avd_creation_is_instant_and_writes_optimal_config() {
     assert!(ini.contains("image.sysdir.1=system-images/android-35/google_apis/x86_64/"));
     let ptr = fs::read_to_string(avd_home.join("soalth_fast_test_dev.ini")).unwrap();
     assert!(ptr.contains("target=android-35"));
-    std::env::remove_var("ANDROID_AVD_HOME");
 }
 
 #[actix_web::test]
@@ -1098,7 +1119,7 @@ fn offline_device_start_recovers_and_reports_immediate_emulator_crash() {
         ),
     )
     .unwrap();
-    std::env::set_var("ANDROID_AVD_HOME", &avd_home);
+    let _avd_guard = AvdHomeGuard::set(&avd_home);
 
     let emu_dir = tmp.path().join("emulator");
     fs::create_dir_all(&emu_dir).unwrap();
@@ -1125,8 +1146,6 @@ fn offline_device_start_recovers_and_reports_immediate_emulator_crash() {
     let after = s.device("alpha").unwrap();
     assert_eq!(after.port, 0);
     assert_eq!(after.status, "failed");
-
-    std::env::remove_var("ANDROID_AVD_HOME");
 }
 
 #[cfg(unix)]
@@ -1172,6 +1191,9 @@ fn shutdown_all_stops_running_emulators_and_resets_state_cleanly() {
 #[test]
 fn reconcile_on_startup_clears_stale_offline_ports_and_locks() {
     let (tmp, mut device) = fixture();
+    let avd_home = tmp.path().join(".avd_home");
+    fs::create_dir_all(&avd_home).unwrap();
+    let _avd_guard = AvdHomeGuard::set(&avd_home);
     device.port = 5626;
     device.status = "offline".into();
     let s = state(tmp.path());
@@ -1982,4 +2004,584 @@ fn parse_sdk_repo_xml_selects_latest_stable_tool_for_os_and_arch() {
     assert!(
         downloader::parse_sdk_repo_xml(xml, base, "windows", "x64", "platform-tools").is_none()
     );
+}
+
+#[test]
+fn grpc_touch_key_encoders_scaling_and_avd_lcd_size() {
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        while *pos < buf.len() && shift < 64 {
+            let b = buf[*pos];
+            *pos += 1;
+            val |= ((b & 0x7f) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    fn decode_touch_frame(framed: &[u8]) -> (i32, i32, i32, i32, i32) {
+        assert_eq!(framed[0], 0);
+        let len = u32::from_be_bytes(framed[1..5].try_into().unwrap()) as usize;
+        let payload = &framed[5..5 + len];
+        let mut pos = 0;
+        let mut touch_slice: &[u8] = &[];
+        let mut display = -1i32;
+        while pos < payload.len() {
+            let tag = read_varint(payload, &mut pos).unwrap();
+            match (tag >> 3, tag & 7) {
+                (1, 2) => {
+                    let l = read_varint(payload, &mut pos).unwrap() as usize;
+                    touch_slice = &payload[pos..pos + l];
+                    pos += l;
+                }
+                (2, 0) => display = read_varint(payload, &mut pos).unwrap() as i32,
+                _ => panic!("unexpected TouchEvent tag {tag}"),
+            }
+        }
+        let mut tp = 0;
+        let (mut x, mut y, mut id, mut pressure) = (-1, -1, -1, -1);
+        while tp < touch_slice.len() {
+            let tag = read_varint(touch_slice, &mut tp).unwrap();
+            let v = read_varint(touch_slice, &mut tp).unwrap() as i32;
+            match tag >> 3 {
+                1 => x = v,
+                2 => y = v,
+                3 => id = v,
+                4 => pressure = v,
+                5 | 6 => {}
+                other => panic!("unexpected Touch field {other}"),
+            }
+        }
+        (x, y, id, pressure, display)
+    }
+
+    // 1. TouchEvent down (pressure = 1024) & up (pressure = 0)
+    let down = display_stream::encode_grpc_touch_event(540, 2208, true);
+    assert_eq!(decode_touch_frame(&down), (540, 2208, 0, 1024, 0));
+    let up = display_stream::encode_grpc_touch_event(540, 2208, false);
+    assert_eq!(decode_touch_frame(&up), (540, 2208, 0, 0, 0));
+
+    // 2. KeyboardEvent W3C mapping & encoding
+    assert_eq!(
+        display_stream::android_key_to_grpc_w3c("KEYCODE_HOME"),
+        Some("GoHome")
+    );
+    assert_eq!(display_stream::android_key_to_grpc_w3c("4"), Some("GoBack"));
+    assert_eq!(
+        display_stream::android_key_to_grpc_w3c("KEYCODE_APP_SWITCH"),
+        Some("AppSwitch")
+    );
+    assert_eq!(
+        display_stream::android_key_to_grpc_w3c("KEYCODE_POWER"),
+        Some("Power")
+    );
+    let key_pkt = display_stream::encode_grpc_key_event("GoHome");
+    assert_eq!(key_pkt[0], 0);
+    assert!(key_pkt.windows(6).any(|w| w == b"GoHome"));
+    let txt_pkt = display_stream::encode_grpc_text_event("hello@123");
+    assert!(txt_pkt.windows(9).any(|w| w == b"hello@123"));
+
+    // 3. Physical coordinate scaling (half-res -> full-res, QHD, landscape, clamping)
+    // 270 / 539 * 1079 = 540.501 -> 541; 1104 / 1199 * 2399 = 2208.921 -> 2209
+    assert_eq!(
+        display_stream::scale_to_physical(270, 1104, 540, 1200, 1080, 2400),
+        (541, 2209)
+    );
+    assert_eq!(
+        display_stream::scale_to_physical(539, 1199, 540, 1200, 1080, 2400),
+        (1079, 2399)
+    );
+    assert_eq!(
+        display_stream::scale_to_physical(0, 0, 540, 1200, 1440, 3120),
+        (0, 0)
+    );
+    assert_eq!(
+        display_stream::scale_to_physical(1200, 540, 1200, 540, 2400, 1080),
+        (2399, 1079)
+    );
+    assert_eq!(
+        display_stream::scale_to_physical(9999, -50, 1080, 2400, 1080, 2400),
+        (1079, 0)
+    );
+
+    // 4. Instant AVD config.ini LCD dimension reader
+    let tmp = tempfile::tempdir().unwrap();
+    let avd = tmp.path().join("pixel_test");
+    fs::create_dir_all(&avd).unwrap();
+    fs::write(
+        avd.join("config.ini"),
+        "avd.ini.encoding=UTF-8\nhw.lcd.width=1080\nhw.lcd.height=2400\nhw.lcd.density=420\n",
+    )
+    .unwrap();
+    assert_eq!(
+        display_stream::read_avd_lcd_size(tmp.path(), "pixel_test"),
+        Some((1080, 2400))
+    );
+    assert_eq!(
+        display_stream::read_avd_lcd_size(tmp.path(), "missing"),
+        None
+    );
+}
+
+#[tokio::test]
+async fn grpc_live_touch_key_and_http_input_accuracy() {
+    use std::sync::{Arc, Mutex};
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let _guard = cancel_test_lock().write().await;
+
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    fn read_varint(buf: &[u8], pos: &mut usize) -> Option<u64> {
+        let mut val = 0u64;
+        let mut shift = 0u32;
+        while *pos < buf.len() && shift < 64 {
+            let b = buf[*pos];
+            *pos += 1;
+            val |= ((b & 0x7f) as u64) << shift;
+            if (b & 0x80) == 0 {
+                return Some(val);
+            }
+            shift += 7;
+        }
+        None
+    }
+
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    enum RecEvent {
+        Touch(i32, i32, i32),
+        Key(String),
+    }
+
+    let recorded: Arc<Mutex<Vec<RecEvent>>> = Arc::new(Mutex::new(Vec::new()));
+    let recorded_srv = recorded.clone();
+
+    // Build a small scaled 54x120 RGBA screenshot frame (matching 1080x2400 aspect ratio).
+    let w = 54u32;
+    let h = 120u32;
+    let pixel_len = (w * h * 4) as usize;
+    let mut sub = Vec::new();
+    sub.push(0x08);
+    varint(1, &mut sub);
+    sub.push(0x18);
+    varint(w as u64, &mut sub);
+    sub.push(0x20);
+    varint(h as u64, &mut sub);
+    let mut proto_hdr = Vec::new();
+    proto_hdr.push(0x0a);
+    varint(sub.len() as u64, &mut proto_hdr);
+    proto_hdr.extend_from_slice(&sub);
+    proto_hdr.push(0x22);
+    varint(pixel_len as u64, &mut proto_hdr);
+    let mut frame_template = Vec::with_capacity(5 + proto_hdr.len() + pixel_len);
+    frame_template.push(0u8);
+    frame_template.extend_from_slice(&((proto_hdr.len() + pixel_len) as u32).to_be_bytes());
+    frame_template.extend_from_slice(&proto_hdr);
+    frame_template.resize(5 + proto_hdr.len() + pixel_len, 0x42);
+    let frame_bytes = bytes::Bytes::from(frame_template);
+
+    let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_port = grpc_listener.local_addr().unwrap().port();
+
+    let srv_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = grpc_listener.accept().await {
+            let _ = tcp.set_nodelay(true);
+            let fb = frame_bytes.clone();
+            let rec = recorded_srv.clone();
+            tokio::spawn(async move {
+                let Ok(mut conn) = h2::server::Builder::new().handshake(tcp).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    let path = req.uri().path().to_string();
+                    if path.ends_with("/streamScreenshot") {
+                        let resp = http::Response::builder()
+                            .status(200)
+                            .header("content-type", "application/grpc")
+                            .body(())
+                            .unwrap();
+                        let Ok(mut send) = respond.send_response(resp, false) else {
+                            return;
+                        };
+                        let fb_stream = fb.clone();
+                        tokio::spawn(async move {
+                            for _ in 0..40 {
+                                let mut rem = fb_stream.clone();
+                                while !rem.is_empty() {
+                                    send.reserve_capacity(rem.len().min(65536));
+                                    let cap =
+                                        match std::future::poll_fn(|cx| send.poll_capacity(cx))
+                                            .await
+                                        {
+                                            Some(Ok(c)) if c > 0 => c,
+                                            _ => return,
+                                        };
+                                    let chunk = rem.split_to(cap.min(rem.len()));
+                                    if send.send_data(chunk, false).is_err() {
+                                        return;
+                                    }
+                                }
+                                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+                            }
+                        });
+                    } else if path.ends_with("/sendTouch") || path.ends_with("/sendKey") {
+                        let rec_inner = rec.clone();
+                        tokio::spawn(async move {
+                            let mut body_stream = req.into_body();
+                            let mut raw = Vec::new();
+                            while let Some(Ok(chunk)) = body_stream.data().await {
+                                let _ = body_stream.flow_control().release_capacity(chunk.len());
+                                raw.extend_from_slice(&chunk);
+                            }
+                            if raw.len() >= 5 {
+                                let mlen =
+                                    u32::from_be_bytes(raw[1..5].try_into().unwrap()) as usize;
+                                let msg = &raw[5..5 + mlen.min(raw.len() - 5)];
+                                if path.ends_with("/sendTouch") {
+                                    let mut pos = 0;
+                                    while pos < msg.len() {
+                                        let tag = read_varint(msg, &mut pos).unwrap();
+                                        if (tag >> 3) == 1 && (tag & 7) == 2 {
+                                            let l = read_varint(msg, &mut pos).unwrap() as usize;
+                                            let sub = &msg[pos..pos + l];
+                                            pos += l;
+                                            let mut sp = 0;
+                                            let (mut x, mut y, mut p) = (0, 0, 0);
+                                            while sp < sub.len() {
+                                                let st = read_varint(sub, &mut sp).unwrap();
+                                                let sv = read_varint(sub, &mut sp).unwrap() as i32;
+                                                match st >> 3 {
+                                                    1 => x = sv,
+                                                    2 => y = sv,
+                                                    4 => p = sv,
+                                                    _ => {}
+                                                }
+                                            }
+                                            rec_inner
+                                                .lock()
+                                                .unwrap()
+                                                .push(RecEvent::Touch(x, y, p));
+                                        } else if (tag & 7) == 0 {
+                                            let _ = read_varint(msg, &mut pos);
+                                        }
+                                    }
+                                } else {
+                                    let mut pos = 0;
+                                    while pos < msg.len() {
+                                        let tag = read_varint(msg, &mut pos).unwrap();
+                                        if (tag >> 3) == 4 && (tag & 7) == 2 {
+                                            let l = read_varint(msg, &mut pos).unwrap() as usize;
+                                            let k = String::from_utf8_lossy(&msg[pos..pos + l])
+                                                .to_string();
+                                            pos += l;
+                                            rec_inner.lock().unwrap().push(RecEvent::Key(k));
+                                        } else if (tag & 7) == 0 {
+                                            let _ = read_varint(msg, &mut pos);
+                                        } else if (tag & 7) == 2 {
+                                            let l = read_varint(msg, &mut pos).unwrap() as usize;
+                                            pos += l;
+                                        }
+                                    }
+                                }
+                            }
+                            let resp = http::Response::builder()
+                                .status(200)
+                                .header("content-type", "application/grpc")
+                                .body(())
+                                .unwrap();
+                            if let Ok(mut send) = respond.send_response(resp, false) {
+                                let mut trailers = http::HeaderMap::new();
+                                trailers.insert("grpc-status", "0".parse().unwrap());
+                                let _ = send.send_trailers(trailers);
+                            }
+                        });
+                    }
+                }
+            });
+        }
+    });
+
+    let disc_dir = tempfile::tempdir().unwrap();
+    let emu_port = 5690u16;
+    fs::write(
+        disc_dir.path().join("pid_9191.ini"),
+        format!("port.serial=emulator-{emu_port}\ngrpc.port={grpc_port}\ngrpc.token=tok_touch\n"),
+    )
+    .unwrap();
+    std::env::set_var("SOALTH_GRPC_DISCOVERY_DIR", disc_dir.path());
+
+    let (tmp, mut d) = fixture();
+    d.id = "touch_grpc_e2e".into();
+    d.status = "running".into();
+    d.port = emu_port;
+    let s = Arc::new(state(tmp.path()));
+    // Write AVD config.ini with physical 1080x2400 LCD so frame 1 & touch have exact physical size.
+    let avd_dir = s.device_store.devices_dir.join(&d.id);
+    fs::create_dir_all(&avd_dir).unwrap();
+    fs::write(
+        avd_dir.join("config.ini"),
+        "hw.lcd.width=1080\nhw.lcd.height=2400\n",
+    )
+    .unwrap();
+    s.device_store.insert(&d).unwrap();
+
+    let (base_url, token) = display_stream::ensure_stream_server(s.clone()).unwrap();
+    let stream_port: u16 = base_url.rsplit(':').next().unwrap().parse().unwrap();
+
+    // 1. Open GET /stream and verify first SLGR frame immediately advertises 1080x2400 physical size.
+    let mut stream_sock = tokio::net::TcpStream::connect(("127.0.0.1", stream_port))
+        .await
+        .unwrap();
+    stream_sock
+        .write_all(
+            format!(
+                "GET /stream/{}?codec=auto&max=1200&token={} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n",
+                d.id, token
+            )
+            .as_bytes(),
+        )
+        .await
+        .unwrap();
+    let mut stream_reader = BufReader::new(stream_sock);
+    loop {
+        let mut line = String::new();
+        stream_reader.read_line(&mut line).await.unwrap();
+        if line == "\r\n" || line.is_empty() {
+            break;
+        }
+    }
+    let mut size_line = String::new();
+    stream_reader.read_line(&mut size_line).await.unwrap();
+    let chunk_len = usize::from_str_radix(size_line.trim(), 16).unwrap();
+    let mut first_pkt = vec![0u8; chunk_len];
+    stream_reader.read_exact(&mut first_pkt).await.unwrap();
+    assert_eq!(&first_pkt[0..4], b"SLGR");
+    assert_eq!(
+        u32::from_le_bytes(first_pkt[4..8].try_into().unwrap()),
+        1080
+    );
+    assert_eq!(
+        u32::from_le_bytes(first_pkt[8..12].try_into().unwrap()),
+        2400
+    );
+    assert_eq!(u32::from_le_bytes(first_pkt[12..16].try_into().unwrap()), w);
+    assert_eq!(u32::from_le_bytes(first_pkt[16..20].try_into().unwrap()), h);
+
+    // 2. Send 5 ordered inputs over ONE persistent keep-alive HTTP/1.1 connection to POST /input.
+    let in_sock = tokio::net::TcpStream::connect(("127.0.0.1", stream_port))
+        .await
+        .unwrap();
+    let _ = in_sock.set_nodelay(true);
+    let mut in_reader = BufReader::new(in_sock);
+    let cmds = [
+        "down 540 2160 1080 2400",
+        "move 540 1200 1080 2400",
+        "up 540 1200 1080 2400 540 2160",
+        "down 270 1080 540 1200", // half-res input -> must scale to physical (540, 2161)
+        "keyevent KEYCODE_HOME",
+    ];
+    let t0 = std::time::Instant::now();
+    for cmd in cmds {
+        let req = format!(
+            "POST /input/{}?token={} HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: keep-alive\r\n\r\n{}",
+            d.id,
+            token,
+            cmd.len(),
+            cmd
+        );
+        in_reader.get_mut().write_all(req.as_bytes()).await.unwrap();
+        let mut status = String::new();
+        in_reader.read_line(&mut status).await.unwrap();
+        assert!(
+            status.starts_with("HTTP/1.1 200 OK"),
+            "unexpected: {status}"
+        );
+        let mut engine_hdr = String::new();
+        let mut clen = 0usize;
+        loop {
+            let mut hline = String::new();
+            in_reader.read_line(&mut hline).await.unwrap();
+            if hline == "\r\n" || hline.is_empty() {
+                break;
+            }
+            if let Some(v) = hline.strip_prefix("X-Input-Engine:") {
+                engine_hdr = v.trim().to_string();
+            }
+            if let Some(v) = hline.strip_prefix("Content-Length:") {
+                clen = v.trim().parse().unwrap_or(0);
+            }
+        }
+        let mut body = vec![0u8; clen];
+        in_reader.read_exact(&mut body).await.unwrap();
+        assert_eq!(body, b"OK");
+        assert_eq!(engine_hdr, "grpc");
+    }
+    let elapsed_ms = t0.elapsed().as_millis();
+    assert!(
+        elapsed_ms < 250,
+        "5 keep-alive gRPC inputs should finish in a few ms, took {elapsed_ms}ms"
+    );
+
+    let events = recorded.lock().unwrap().clone();
+    assert_eq!(events.len(), 5, "expected 5 gRPC events, got {events:?}");
+    assert_eq!(events[0], RecEvent::Touch(540, 2160, 1024));
+    assert_eq!(events[1], RecEvent::Touch(540, 1200, 1024));
+    assert_eq!(events[2], RecEvent::Touch(540, 1200, 0));
+    // Half-res (270, 1080) in 540x1200 maps to physical (~540, ~2161) in 1080x2400
+    match events[3] {
+        RecEvent::Touch(x, y, p) => {
+            assert!((x - 540).abs() <= 2, "scaled x={x}");
+            assert!((y - 2161).abs() <= 2, "scaled y={y}");
+            assert_eq!(p, 1024);
+        }
+        ref other => panic!("expected scaled Touch, got {other:?}"),
+    }
+    assert_eq!(events[4], RecEvent::Key("GoHome".into()));
+
+    drop(stream_reader);
+    display_stream::close_device_session(&d.id);
+    srv_task.abort();
+    std::env::remove_var("SOALTH_GRPC_DISCOVERY_DIR");
+}
+
+#[test]
+fn reconcile_on_startup_recovers_valid_orphans_and_cleans_broken_leftovers_and_dangling_pointers() {
+    let tmp = tempfile::tempdir().unwrap();
+    let devices_dir = tmp.path().join("devices");
+    let avd_home = tmp.path().join("avd_home");
+    let other_lib = tmp.path().join("other_lib_avd");
+    fs::create_dir_all(&devices_dir).unwrap();
+    fs::create_dir_all(&avd_home).unwrap();
+    fs::create_dir_all(&other_lib).unwrap();
+    fs::write(
+        other_lib.join("config.ini"),
+        "image.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
+    )
+    .unwrap();
+    let _avd_guard = AvdHomeGuard::set(&avd_home);
+
+    // 1. Valid orphaned AVD folder left on disk after DB wipe (`0/0` devices in SQLite).
+    let chess_dir = devices_dir.join("chess");
+    fs::create_dir_all(&chess_dir).unwrap();
+    fs::write(
+        chess_dir.join("config.ini"),
+        "image.sysdir.1=system-images/android-34/google_apis/x86_64/\nhw.ramSize=3072\n",
+    )
+    .unwrap();
+    fs::write(chess_dir.join("multiinstance.lock"), "").unwrap();
+
+    // 2. Incomplete/broken leftover directory with no `config.ini`.
+    let broken_dir = devices_dir.join("broken_avd");
+    fs::create_dir_all(&broken_dir).unwrap();
+    fs::write(broken_dir.join("leftover.tmp"), "junk").unwrap();
+
+    // 3. Dangling `soalth_ghost.ini` pointer pointing to a deleted folder.
+    let ghost_ptr = avd_home.join("soalth_ghost.ini");
+    fs::write(
+        &ghost_ptr,
+        format!(
+            "avd.ini.encoding=UTF-8\npath={}\ntarget=android-34\n",
+            devices_dir.join("ghost").display()
+        ),
+    )
+    .unwrap();
+
+    // 4. Valid `soalth_other.ini` belonging to another live library outside `devices_dir` (must be kept).
+    let other_ptr = avd_home.join("soalth_other.ini");
+    fs::write(
+        &other_ptr,
+        format!(
+            "avd.ini.encoding=UTF-8\npath={}\ntarget=android-34\n",
+            other_lib.display()
+        ),
+    )
+    .unwrap();
+
+    let s = state(&devices_dir);
+    assert!(s.device_store.list().unwrap().is_empty());
+
+    s.reconcile_on_startup();
+
+    // Valid orphan `chess` is automatically recovered and visible instead of hidden behind `0/0`.
+    let list = s.device_store.list().unwrap();
+    assert_eq!(list.len(), 1);
+    assert_eq!(list[0].id, "chess");
+    assert_eq!(list[0].api_level, 34);
+    assert_eq!(list[0].status, "stopped");
+    assert_eq!(list[0].port, 0);
+    assert!(!chess_dir.join("multiinstance.lock").exists());
+    assert!(avd_home.join("soalth_chess.ini").is_file());
+
+    // Incomplete leftover folder and dangling pointer are both cleaned up.
+    assert!(!broken_dir.exists());
+    assert!(!ghost_ptr.exists());
+
+    // Live pointer belonging to another library is untouched.
+    assert!(other_ptr.is_file());
+}
+
+#[test]
+fn available_auto_cleans_dangling_pointer_and_empty_leftover_dir_for_recreation() {
+    let tmp = tempfile::tempdir().unwrap();
+    let devices_dir = tmp.path().join("devices");
+    let avd_home = tmp.path().join("avd_home");
+    fs::create_dir_all(&devices_dir).unwrap();
+    fs::create_dir_all(&avd_home).unwrap();
+    let _avd_guard = AvdHomeGuard::set(&avd_home);
+
+    let s = state(&devices_dir);
+    assert!(s.device_store.list().unwrap().is_empty());
+
+    // Simulate geek.exe deleting `%APPDATA%\soalth` while leaving `~/.android/avd/soalth_chess.ini`.
+    let dangling_ptr = avd_home.join("soalth_chess.ini");
+    fs::write(
+        &dangling_ptr,
+        format!(
+            "avd.ini.encoding=UTF-8\npath={}\ntarget=android-34\n",
+            devices_dir.join("chess").display()
+        ),
+    )
+    .unwrap();
+    assert_eq!(
+        library::available(&s.device_store, "Chess").unwrap(),
+        "chess"
+    );
+    assert!(
+        !dangling_ptr.exists(),
+        "dangling soalth_chess.ini should have been removed automatically"
+    );
+
+    // Simulate an empty/broken leftover directory without `config.ini`.
+    let empty_dir = devices_dir.join("checkers");
+    fs::create_dir_all(&empty_dir).unwrap();
+    assert_eq!(
+        library::available(&s.device_store, "Checkers").unwrap(),
+        "checkers"
+    );
+    assert!(
+        !empty_dir.exists(),
+        "broken leftover folder without config.ini should have been removed automatically"
+    );
+
+    // A valid unmanaged AVD folder WITH `config.ini` must NOT be deleted by `available()`.
+    let live_orphan = devices_dir.join("live_orphan");
+    fs::create_dir_all(&live_orphan).unwrap();
+    fs::write(
+        live_orphan.join("config.ini"),
+        "image.sysdir.1=system-images/android-34/google_apis/x86_64/\n",
+    )
+    .unwrap();
+    let err = library::available(&s.device_store, "Live Orphan").unwrap_err();
+    assert!(err.contains("Already exists: live_orphan"), "got: {err}");
+    assert!(live_orphan.join("config.ini").is_file());
 }

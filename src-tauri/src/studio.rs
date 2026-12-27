@@ -624,15 +624,7 @@ fn run(s: &std::sync::Arc<AppState>, op: &str, id: &str, v: V) -> Res<V> {
         )?)),
         "input" => {
             let cmd = v.as_str().ok_or("Invalid input")?;
-            if !matches!(
-                cmd.split_whitespace().next(),
-                Some("down" | "move" | "up" | "tap" | "swipe" | "scroll" | "keyevent")
-            ) || !cmd
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'.'))
-            {
-                return Err("Invalid input".into());
-            }
+            crate::display_stream::validate_input_command(cmd)?;
             crate::display_stream::send_fast_input(&sdk, &d.id, d.port, cmd)?;
             Ok(json!("OK"))
         }

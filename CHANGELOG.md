@@ -2,6 +2,12 @@
 
 All notable changes to **Soalth** are documented in this file.
 
+## [1.2.0] — 2026-12-28
+
+### Highlights
+- **Pixel-Accurate Touch & `<1 ms` Native gRPC Input**: Added exact `object-fit: contain` coordinate mapping (`src/lib/touchMap.ts`) with letterbox black-bar rejection and chassis-centered touch ripples across Display Tab and Detached Popup. Added instant `config.ini` physical LCD scaling across all input engines (`gRPC`, `scrcpy`, `monkey`, `adb`), multiplexed HTTP/2 QEMU gRPC `EmulatorController.sendTouch` / `sendKey` (`<1 ms`, zero ADB/Java overhead), zero-SQLite HTTP/1.1 keep-alive `POST /input/{id}` + `POST /text/{id}` loopback endpoints, strict FIFO input queueing with latest-`move` coalescing, and honest round-trip input latency telemetry (`Touch X ms` with active engine tooltip).
+- **Startup Orphan AVD Recovery & Pointer Self-Healing**: `reconcile_on_startup()` now automatically re-imports valid orphaned AVDs into `library.sqlite` (preventing empty `0/0` device lists after external cleanup), removes broken/incomplete unlocked leftover folders, and cleans dangling `soalth_*.ini` pointers while preserving pointers to other active libraries. `library::available()` and `recover` also auto-clean dangling pointers before rejecting names with `"Already exists"`.
+
 ## [1.1.0] — 2026-12-27
 
 ### Highlights

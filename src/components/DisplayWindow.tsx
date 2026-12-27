@@ -232,12 +232,21 @@ export default function DisplayWindow() {
                 : `${telemetry.fps} FPS`
               : null,
           telemetry.latencyMs !== null && !telemetry.reconnecting
-            ? `${telemetry.latencyMs}ms`
+            ? telemetry.latencyKind === "input"
+              ? `Touch ${telemetry.latencyMs}ms`
+              : `${telemetry.latencyMs}ms`
             : null,
         ]
           .filter(Boolean)
           .join(" · ")
       : "";
+
+  const telemetryTitle =
+    telemetry?.latencyKind === "input"
+      ? `Input round-trip: ${telemetry.latencyMs} ms${telemetry.inputEngine ? ` (${telemetry.inputEngine})` : ""}`
+      : telemetry?.latencyMs != null
+        ? `Frame paint latency: ${telemetry.latencyMs} ms`
+        : undefined;
 
   const startDrag = (e: React.MouseEvent<HTMLElement>) => {
     if (e.button !== 0) return;
@@ -266,6 +275,7 @@ export default function DisplayWindow() {
           {telemetryLabel && (
             <span
               className={`dw-telemetry ${telemetry?.engine === "gpu" ? "gpu" : ""}`}
+              title={telemetryTitle}
               data-tauri-drag-region
             >
               {telemetryLabel}

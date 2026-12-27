@@ -9,7 +9,16 @@ Built with **Rust**, **Tauri 2**, and **React** — engineered for 60 FPS GPU di
 
 <p>
   <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/v/release/Showshin/Soalth?style=for-the-badge&label=Release&labelColor=18181b&color=e85d3a" alt="Latest Release" /></a>
-  <a href="https://github.com/Showshin/Soalth/releases"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=27272a" alt="Total Downloads" /></a>
+  <a href="https://github.com/Showshin/Soalth/releases"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/total?style=for-the-badge&label=Total%20Downloads&labelColor=18181b&color=27272a" alt="Total Downloads" /></a>
+  <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/latest/total?style=for-the-badge&label=Latest%20Downloads&labelColor=18181b&color=27272a" alt="Latest Release Downloads" /></a>
+  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
+</p>
+
+<p>
+  <a href="https://github.com/Showshin/Soalth/stargazers"><img src="https://img.shields.io/github/stars/Showshin/Soalth?style=for-the-badge&label=Stars&labelColor=18181b&color=27272a" alt="GitHub Stars" /></a>
+  <a href="https://github.com/Showshin/Soalth/network/members"><img src="https://img.shields.io/github/forks/Showshin/Soalth?style=for-the-badge&label=Forks&labelColor=18181b&color=27272a" alt="GitHub Forks" /></a>
+  <a href="https://github.com/Showshin/Soalth/issues"><img src="https://img.shields.io/github/issues/Showshin/Soalth?style=for-the-badge&label=Issues&labelColor=18181b&color=27272a" alt="Open Issues" /></a>
+  <a href="https://github.com/Showshin/Soalth/commits/main"><img src="https://img.shields.io/github/last-commit/Showshin/Soalth?style=for-the-badge&label=Updated&labelColor=18181b&color=27272a" alt="Last Commit" /></a>
   <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-27272a?style=for-the-badge&labelColor=18181b" alt="GPL-3.0 License" /></a>
 </p>
 
@@ -120,13 +129,13 @@ Interact with running Android devices at **60 FPS** through a WebGL2-accelerated
 - **Thermal-Safe Hardware Defaults**: Automatically configures optimal RAM (`2–4 GB` by API/resolution), host GPU acceleration, Quick Boot, and capped CPU core counts, with a one-click **Optimize Config** action for legacy low-RAM / GPU-off AVDs.
 
 ### Windows Reliability & Process Control
-- **Clean Exit & Job Object Reaping**: Assigns spawned emulators to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and cleanly stops all active instances when closing the window or choosing tray **Quit**, plus automatic orphan reconciliation on startup.
+- **Clean Exit & Job Object Reaping**: Assigns spawned emulators to a Windows Job Object (`JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`) and cleanly stops all active instances when closing the window or choosing tray **Quit**, plus automatic startup orphan reconciliation that re-imports valid orphaned AVDs and clears dangling `.ini` pointers or broken leftover directories.
 - **Stale Lock Recovery & Crash-Free Stop**: Probes `multiinstance.lock` with OS-level exclusive locking (`fs2`), cleans unlocked stale locks before boot, detaches active display streams prior to shutdown (`-no-snapshot-save`), and sweeps unresponsive QEMU process trees cleanly.
 - **Non-Blocking Concurrency & Zero-Spawn Stats**: Per-device locking, adaptive background polling, and direct ADB `/proc/stat` + `/proc/meminfo` CPU/RAM telemetry.
 - **Delete All Data Wizard**: Selectively clear Soalth data, AVDs, caches, or logs from **Settings → Delete All Data** with space preview and confirmation while keeping the app responsive.
 
 ### Full Device Toolkit
-- **60 FPS GPU Display Studio & Detached Popup**: Native Rust HTTP/2 gRPC (`EmulatorController`) streaming hub feeding a zero-copy WebGL2 `<canvas>` shared across the Display tab, DPI-safe Detached Popup, and Grid — with `<2 ms` touch, scroll, and full host keyboard/Unicode input over an on-demand SHA-1-verified `scrcpy-server v5.2` control channel, automatic WebCodecs H.264 / RAW fallbacks, live `GPU · 60 FPS · ms` telemetry, vertical hardware button rail, and inline Text / Deep Link injection.
+- **60 FPS GPU Display Studio & Pixel-Accurate `<1 ms` Input**: Native Rust HTTP/2 gRPC (`EmulatorController`) streaming hub feeding a zero-copy WebGL2 `<canvas>` shared across the Display tab, DPI-safe Detached Popup, and Grid. Uses exact `object-fit: contain` coordinate mapping with letterbox rejection, multiplexed HTTP/2 gRPC `sendTouch` / `sendKey` (`<1 ms`) over a zero-SQLite keep-alive loopback FIFO input queue (with `scrcpy-server v5.2` / `monkey` / `adb` fallbacks), honest round-trip input latency telemetry (`Touch X ms`), WebCodecs H.264 / RAW fallbacks, full host keyboard/Unicode input, vertical hardware button rail, and inline Text / Deep Link injection.
 - **66 Preloaded Fingerprint Profiles**: Search, create, and delete hardware profiles plus live ADB spoofing for IMEI / IMEI2, phone number, SIM country/operator, Android ID, Wi-Fi MAC, timezone, and locale.
 - **Command Deck & Lifecycle**: Quick Boot, Cold Boot, Snapshots, Clone, `.tar.gz` Export/Import, File Explorer, Mock GPS, ADB Root / Magisk Root / Hide Root, CA cert & Proxy setup, Screen Captures, Logcat, and a local REST API ([`openapi.json`](openapi.json)).
 

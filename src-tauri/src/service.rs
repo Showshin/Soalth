@@ -140,6 +140,7 @@ impl AppState {
             let pointer = lib::pointer(&avd_name)?;
             let content = fs::read_to_string(dir.join("config.ini")).map_err(error)?;
             let api_level = lib::api_from_ini(&content)?;
+            lib::cleanup_dangling_pointer(&pointer, &s.devices_dir);
             if pointer.exists() {
                 lib::verify(&pointer, &dir)?
             } else {
@@ -605,16 +606,137 @@ impl AppState {
         self.stop_all_active(app, "app exit");
     }
 
-    /// Reconcile any leftover `port != 0` devices after an unexpected crash or hard kill.
+    /// Reconcile unmanaged AVD folders in `devices_dir` and dangling `soalth_*.ini` pointers
+    /// (for example after an external uninstaller wipes `library.sqlite` or deletes device files
+    /// without cleaning `~/.android/avd/`).
+    /// - Valid orphaned AVD folder (`config.ini` + valid API) -> auto-recovered into `devices.db`
+    ///   so it is immediately visible in the UI instead of hidden behind `0/0`.
+    /// - Incomplete/corrupt leftover folder (no `config.ini`, unlocked) -> removed automatically.
+    /// - Dangling `~/.android/avd/soalth_*.ini` pointer -> removed automatically.
+    fn reconcile_orphans_on_startup(&self) -> bool {
+        let Ok(existing) = self.device_store.list() else {
+            return false;
+        };
+        let mut managed: std::collections::HashSet<String> =
+            existing.into_iter().map(|d| d.id).collect();
+        let mut changed = false;
+
+        // 1. Scan `devices_dir` for unmanaged directories.
+        if let Ok(entries) = fs::read_dir(&self.device_store.devices_dir) {
+            let mut dirs: Vec<(String, PathBuf)> = entries
+                .flatten()
+                .filter_map(|e| {
+                    let name = e.file_name().to_string_lossy().into_owned();
+                    if name.starts_with('.') || managed.contains(&name) {
+                        return None;
+                    }
+                    let path = e.path();
+                    let meta = fs::symlink_metadata(&path).ok()?;
+                    if meta.file_type().is_symlink() || !meta.is_dir() {
+                        return None;
+                    }
+                    if !crate::device::valid(&name) {
+                        return None;
+                    }
+                    Some((name, path))
+                })
+                .collect();
+            dirs.sort_by(|a, b| a.0.cmp(&b.0));
+
+            for (id, dir) in dirs {
+                if dir.join("config.ini").is_file() {
+                    if lib::idle(&dir).is_err() {
+                        continue;
+                    }
+                    let Ok(content) = fs::read_to_string(dir.join("config.ini")) else {
+                        continue;
+                    };
+                    let Ok(api_level) = lib::api_from_ini(&content) else {
+                        continue;
+                    };
+                    let avd_name = format!("soalth_{id}");
+                    let Ok(pointer) = lib::pointer(&avd_name) else {
+                        continue;
+                    };
+                    lib::cleanup_dangling_pointer(&pointer, &self.device_store.devices_dir);
+                    if pointer.exists() {
+                        if lib::verify(&pointer, &dir).is_err() {
+                            // Pointer belongs to another live library; do not hijack it.
+                            continue;
+                        }
+                    } else if avd_manager::register_avd_at_path(&avd_name, &dir).is_err() {
+                        continue;
+                    }
+                    let d = Device {
+                        id: id.clone(),
+                        display_name: id.clone(),
+                        avd_name,
+                        profile: None,
+                        fingerprint_profile: None,
+                        api_level,
+                        status: "stopped".into(),
+                        port: 0,
+                        root_enabled: false,
+                        adb_enabled: true,
+                        writable_system: false,
+                        created_at: chrono::Utc::now().to_rfc3339(),
+                    };
+                    if self.device_store.insert(&d).is_ok() {
+                        managed.insert(id.clone());
+                        self.device_store
+                            .event(&format!("{id} • recovered orphaned device on startup"));
+                        changed = true;
+                    }
+                } else if lib::cleanup_broken_orphan_dir(&dir) {
+                    self.device_store.event(&format!(
+                        "{id} • removed incomplete leftover folder on startup"
+                    ));
+                }
+            }
+        }
+
+        // 2. Scan `~/.android/avd/` for dangling `soalth_*.ini` pointers not owned by any managed device.
+        if let Ok(avd_root) = lib::root() {
+            if let Ok(entries) = fs::read_dir(avd_root) {
+                for entry in entries.flatten() {
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    let Some(id) = fname
+                        .strip_prefix("soalth_")
+                        .and_then(|s| s.strip_suffix(".ini"))
+                    else {
+                        continue;
+                    };
+                    if managed.contains(id) {
+                        continue;
+                    }
+                    if lib::cleanup_dangling_pointer(&entry.path(), &self.device_store.devices_dir)
+                    {
+                        self.device_store
+                            .event(&format!("{id} • removed dangling AVD pointer on startup"));
+                    }
+                }
+            }
+        }
+
+        changed
+    }
+
+    /// Reconcile orphaned folders/pointers and any leftover `port != 0` devices after an
+    /// unexpected crash, hard kill, or partial external uninstall.
+    /// - Valid orphaned AVD folder -> auto-recovered into `devices.db` and shown in the UI.
+    /// - Dangling `soalth_*.ini` / empty leftover folder -> cleaned up automatically.
     /// - Dead port -> cleans stale locks and resets immediately to `stopped`.
     /// - Healthy running emulator -> re-adopts immediately as `running`.
     /// - Hung/unresponsive orphan -> force-stops, cleans locks, and resets to `stopped`.
     pub fn reconcile_on_startup(&self) {
+        let mut changed = self.reconcile_orphans_on_startup();
         let Ok(list) = self.device_store.list() else {
+            if changed {
+                self.emit_devices_changed();
+            }
             return;
         };
         let sdk = self.sdk().ok();
-        let mut changed = false;
         for dev in list {
             if dev.port == 0 {
                 continue;
