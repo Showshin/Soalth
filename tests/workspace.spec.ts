@@ -1,0 +1,785 @@
+import { expect, test } from "@playwright/test";
+test.beforeEach(async ({ page }) => {
+  await page.addInitScript(() => {
+    const devices = ["Atlas", "Delta"].map((display_name, i) => ({
+      id: display_name.toLowerCase(),
+      display_name,
+      status: i ? "booting" : "stopped",
+      port: i ? 5554 : 0,
+      api_level: 31,
+      profile: "Pixel 6",
+    }));
+    const calls: any[] = [];
+    Object.assign(window, {
+      calls,
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args: any = {}) => {
+          calls.push({ cmd, args });
+          if (cmd === "list_devices") return devices;
+          if (cmd === "get_config")
+            return {
+              default_abi: "x86_64",
+              default_tag: "google_apis",
+              default_api_level: 34,
+            };
+          if (cmd === "list_profiles")
+            return [{ name: "Android 12", fingerprint: "a/b/c:12/d/e:f/g" }];
+          if (cmd === "list_available_images_cmd")
+            return [34, 31].flatMap((api_level) =>
+              ["x86_64", "arm64-v8a"].map((abi) => ({
+                api_level,
+                abi,
+                tag: "google_apis",
+              })),
+            );
+          if (cmd === "studio")
+            return {
+              info: {
+                abi: "arm64-v8a",
+                sdk: true,
+                adb: true,
+                emulator: true,
+                free: 1024,
+              },
+              preferences: {},
+              storage: [],
+              images: [],
+              history: [],
+            }[args.op];
+          if (cmd === "plugin:dialog|message") return "Cancel";
+          return null;
+        },
+      },
+    });
+  });
+  await page.goto("/");
+  await expect(page.locator(".device-card")).toHaveCount(2);
+});
+test("filter and select", async ({ page }) => {
+  await page.locator("#search").fill("atl");
+  await expect(page.locator(".device-card")).toHaveCount(1);
+  await page.locator(".device-card").click();
+  await expect(page.locator(".panel-device-name")).toContainText("Atlas");
+  await page.screenshot({ path: ".test-results/desktop.png" });
+});
+test("no boot kill", async ({ page }) => {
+  await page.waitForTimeout(5300);
+  expect(
+    await page.evaluate(() =>
+      window.calls.some((x) => x.cmd === "stop_device" || x.args.op === "stop"),
+    ),
+  ).toBe(false);
+});
+test("cancel delete", async ({ page }) => {
+  await page.locator(".btn-danger").first().click();
+  expect(
+    await page.evaluate(() =>
+      window.calls.some((x) => x.cmd === "plugin:dialog|message"),
+    ),
+  ).toBe(true);
+  expect(
+    await page.evaluate(() => window.calls.some((x) => x.args.op === "delete")),
+  ).toBe(false);
+});
+test("profile pins Android release and ARM host", async ({ page }) => {
+  await page.getByText("New device", { exact: true }).first().click();
+  await page.locator(".profile-card").first().click();
+  await page.locator(".modal-actions .btn-primary").click();
+  await expect(page.locator(".modal select").first()).toHaveValue("31");
+  await expect(page.locator(".modal select").nth(1)).toHaveValue("arm64-v8a");
+});
+test("workspace and grid", async ({ page }) => {
+  await page.getByText("Workspace", { exact: true }).click();
+  await expect(page.getByText("Storage & recovery")).toBeVisible();
+  await page.getByText("Grid", { exact: true }).click();
+  await expect(page.locator("article")).toHaveCount(2);
+});
+test("settings shortcut and theme toggle", async ({ page }) => {
+  await page.keyboard.press("Control+,");
+  await expect(page.locator(".settings-panel")).toBeVisible();
+  await page.locator(".settings-close-btn").click();
+  await page.getByTitle("Theme").click();
+  await expect(page.locator(".app")).toHaveAttribute("data-theme", "light");
+  await page.getByTitle("Theme").click();
+  await expect(page.locator(".app")).toHaveAttribute("data-theme", "dark");
+});
+test("management and offline tool states", async ({ page }) => {
+  await page.getByText("Manage", { exact: true }).click();
+  await expect(page.getByText("Snapshots", { exact: true })).toBeVisible();
+  await expect(
+    page.locator(".desk button").filter({ hasText: /^save$/ }),
+  ).toBeDisabled();
+  await page.getByText("Developer", { exact: true }).click();
+  await expect(page.getByText("Start the device to continue.")).toBeVisible();
+});
+test("SDK setup errors leave bundled profiles visible (#10)", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = (cmd: string, args: unknown) =>
+      cmd === "list_available_images_cmd"
+        ? Promise.reject("Open Workspace to install command-line tools")
+        : invoke(cmd, args);
+  });
+  await page.getByText("New device", { exact: true }).first().click();
+  await expect(page.locator(".error-msg")).toContainText("Open Workspace");
+  await expect(page.locator(".profile-card")).toContainText("Android 12");
+});
+
+test("repair unpacked SDK tools and retry without losing device name (#10)", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    let repaired = false;
+    bridge.invoke = async (cmd: string, args: any) => {
+      if (cmd === "studio" && args.op === "repair_tools") {
+        repaired = true;
+        return "SDK tools ready";
+      }
+      if (!repaired && cmd === "studio" && args.op === "info")
+        return { sdk: false, repairTools: true, abi: "arm64-v8a" };
+      if (!repaired && cmd === "list_available_images_cmd")
+        throw new Error("Unpacked SDK tools found");
+      return invoke(cmd, args);
+    };
+  });
+  await page.getByText("New device", { exact: true }).first().click();
+  await page.getByPlaceholder("My Device").fill("Ultra_Lab");
+  await expect(page.getByRole("button", { name: "Next" })).toBeDisabled();
+  await page.getByRole("button", { name: "Repair SDK layout" }).click();
+  await expect(page.getByRole("button", { name: "Next" })).toBeEnabled();
+  await expect(page.getByPlaceholder("My Device")).toHaveValue("Ultra_Lab");
+  await expect(page.locator(".error-msg")).toHaveCount(0);
+  await page.getByRole("button", { name: "Next" }).click();
+  await expect(page.locator(".modal select").first()).toHaveValue("34");
+});
+
+test("incomplete SDK links to package installation without fetching images", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (cmd: string, args: any) =>
+      cmd === "studio" && args.op === "info"
+        ? { sdk: true, emulator: false, adb: false, abi: "arm64-v8a" }
+        : invoke(cmd, args);
+  });
+  await page.getByText("New device", { exact: true }).first().click();
+  await page.getByText("Finish Android SDK setup in Workspace").click();
+  await expect(
+    page.getByText("Install emulator", { exact: true }),
+  ).toBeEnabled();
+  expect(
+    await page.evaluate(() =>
+      (window as any).calls.some(
+        (c: any) => c.cmd === "list_available_images_cmd",
+      ),
+    ),
+  ).toBe(false);
+});
+
+test("create device flow with profile search and smart hardware defaults", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (cmd: string, args: any) => {
+      if (cmd === "list_profiles")
+        return [
+          {
+            name: "Samsung Galaxy S24 Ultra",
+            brand: "samsung",
+            model: "SM-S928B",
+            manufacturer: "samsung",
+            device: "e3q",
+            fingerprint: "samsung/e3qxxx/e3q:14/UP1A/1:user/release-keys",
+            dpi: 560,
+            resolution_w: 1440,
+            resolution_h: 3120,
+          },
+          {
+            name: "Pixel 8",
+            brand: "google",
+            model: "Pixel 8",
+            manufacturer: "Google",
+            device: "shiba",
+            fingerprint: "google/shiba/shiba:14/UQ1A/1:user/release-keys",
+            dpi: 428,
+            resolution_w: 1080,
+            resolution_h: 2400,
+          },
+        ];
+      if (cmd === "list_available_images_cmd")
+        return [
+          {
+            api_level: 34,
+            abi: "arm64-v8a",
+            tag: "google_apis",
+            description: "Android 14",
+            installed: true,
+          },
+        ];
+      return invoke(cmd, args);
+    };
+  });
+  await page.getByText("New device", { exact: true }).first().click();
+  await expect(page.locator(".profile-card")).toHaveCount(2);
+  await page.getByPlaceholder(/Filter profiles/i).fill("S24");
+  await expect(page.locator(".profile-card")).toHaveCount(1);
+  await page.locator(".profile-card").first().click();
+  await page.getByPlaceholder("My Device").fill("Galaxy_S24_Lab");
+  await page.screenshot({ path: ".test-results/wizard-step1.png" });
+  await page.getByRole("button", { name: "Next" }).click();
+  await expect(page.getByText("Installed locally")).toBeVisible();
+  await page.screenshot({ path: ".test-results/wizard-step2.png" });
+  await page.getByRole("button", { name: "Create Device" }).click();
+  const createCall = await page.evaluate(() =>
+    (window as any).calls.find((c: any) => c.cmd === "create_device"),
+  );
+  expect(createCall).toBeTruthy();
+  expect(createCall.args.name).toBe("Galaxy_S24_Lab");
+  expect(createCall.args.ramMb).toBe(4096);
+  expect(createCall.args.gpuMode).toBe("auto");
+});
+
+test("start, cold boot, force stop unresponsive, and optimize low-RAM/GPU-off config", async ({
+  page,
+}) => {
+  await page.evaluate(() => {
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const invoke = bridge.invoke;
+    bridge.invoke = async (cmd: string, args: any) => {
+      if (cmd === "list_devices")
+        return [
+          {
+            id: "galaxy_s24_lab",
+            display_name: "Galaxy_S24_Lab",
+            status: "stopped",
+            port: 0,
+            api_level: 34,
+            profile: "pixel_6_pro",
+            fingerprint_profile: "Samsung Galaxy S24 Ultra",
+          },
+          {
+            id: "canary_node",
+            display_name: "Canary_Node",
+            status: "unresponsive",
+            port: 5556,
+            api_level: 34,
+            profile: "pixel_6_pro",
+            fingerprint_profile: null,
+          },
+        ];
+      if (cmd === "studio" && args.op === "resources" && args.id === "galaxy_s24_lab")
+        return {
+          "hw.ramSize": "1536M",
+          "hw.gpu.enabled": "no",
+          "hw.gpu.mode": "off",
+        };
+      return invoke(cmd, args);
+    };
+  });
+  // Trigger refresh by selecting/waiting
+  await page.waitForTimeout(3200);
+  await page.locator(".device-card").filter({ hasText: "Galaxy_S24_Lab" }).click();
+  await expect(page.getByRole("button", { name: "Optimize Config" })).toBeVisible();
+  await page.screenshot({ path: ".test-results/desktop-dark.png" });
+  await page.getByRole("button", { name: "Optimize Config" }).click();
+  const optCall = await page.evaluate(() =>
+    (window as any).calls.find(
+      (c: any) => c.cmd === "operation" && c.args.op === "optimize",
+    ),
+  );
+  expect(optCall).toBeTruthy();
+
+  // Cold boot button invokes operation("start", id, { cold_boot: true })
+  await page.getByRole("button", { name: "Cold Boot" }).click();
+  const coldCall = await page.evaluate(() =>
+    (window as any).calls.find(
+      (c: any) =>
+        c.cmd === "operation" &&
+        c.args.op === "start" &&
+        c.args.v?.cold_boot === true,
+    ),
+  );
+  expect(coldCall).toBeTruthy();
+
+  // Select unresponsive device -> Force Stop button must be visible and call stop with force: true
+  await page.locator(".device-card").filter({ hasText: "Canary_Node" }).click();
+  await expect(page.getByRole("button", { name: "Force Stop" })).toBeVisible();
+  await page.getByRole("button", { name: "Force Stop" }).click();
+  const forceCall = await page.evaluate(() =>
+    (window as any).calls.find(
+      (c: any) =>
+        c.cmd === "operation" &&
+        c.args.op === "stop" &&
+        c.args.v?.force === true,
+    ),
+  );
+  expect(forceCall).toBeTruthy();
+
+  // Capture light theme screenshot too
+  await page.getByTitle("Theme").click();
+  await page.waitForTimeout(200);
+  await page.screenshot({ path: ".test-results/desktop-light.png" });
+});
+
+test("custom Android Display Studio: side hardware rail, FPS pills, pause/zoom, text & deep link", async ({
+  page,
+}) => {
+  // 1x1 valid PNG in base64
+  const tinyPng =
+    "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9awAAAABJRU5ErkJggg==";
+  await page.evaluate((png) => {
+    const bridge = (window as any).__TAURI_INTERNALS__;
+    const orig = bridge.invoke;
+    bridge.invoke = async (cmd: string, args: any) => {
+      if (cmd === "list_devices")
+        return [
+          {
+            id: "pixel_live",
+            display_name: "Pixel_Live",
+            status: "running",
+            port: 5554,
+            api_level: 34,
+            profile: "pixel_9_pro",
+            fingerprint_profile: "Google Pixel 9 Pro",
+          },
+        ];
+      if (cmd === "studio" && args.op === "frame") return png;
+      if (cmd === "studio" && args.op === "stats") return { cpu: 12, ram: 1800, total: 4096 };
+      if (cmd === "take_screenshot") {
+        (window as any).calls.push({ cmd, args });
+        return "pixel_live_shot.png";
+      }
+      return orig(cmd, args);
+    };
+  }, tinyPng);
+
+  await page.waitForTimeout(3200);
+  await page.locator(".device-card").filter({ hasText: "Pixel_Live" }).click();
+  await page.getByRole("button", { name: "Display", exact: true }).click();
+
+  await expect(page.locator(".disp-chassis img")).toBeVisible();
+  await expect(page.locator(".disp-live-pill")).toContainText("LIVE");
+  await expect(page.locator(".disp-fps-btn")).toHaveCount(0);
+
+  // Pause & Resume stream
+  await page.getByRole("button", { name: "Pause" }).click();
+  await expect(page.locator(".disp-live-pill")).toContainText("PAUSED");
+  await page.getByRole("button", { name: "Resume" }).click();
+
+  // Zoom Fit <-> 1:1
+  await page.getByRole("button", { name: "1:1" }).click();
+  await expect(page.locator(".disp-viewport")).toHaveClass(/zoom-full/);
+  await page.getByRole("button", { name: "Fit" }).click();
+
+  // Hardware vertical side rail actions
+  await page.getByTitle("Power / Wake").click();
+  await page.getByTitle("Volume up").click();
+  await page.getByTitle("Back").click();
+  await page.getByTitle("Home").click();
+  await page.getByTitle("Overview").click();
+  await page.getByTitle("Capture screenshot").click();
+  await page.getByTitle("Rotate 90°").click();
+
+  // Open Quick Input strip -> send text & open deep link
+  await page.getByTitle("Type text or open Deep Link").click();
+  await page.locator(".disp-cmd-input").fill("hello soalth");
+  await page.getByRole("button", { name: "Send text" }).click();
+
+  await page.getByRole("button", { name: "Deep Link / URL" }).click();
+  await page.locator(".disp-cmd-input").fill("myapp://checkout/42");
+  await page.getByRole("button", { name: "Open URL" }).click();
+
+  const recorded = await page.evaluate(() => (window as any).calls);
+  expect(
+    recorded.some(
+      (c: any) => c.cmd === "studio" && c.args.op === "input" && c.args.v === "keyevent KEYCODE_POWER",
+    ),
+  ).toBe(true);
+  expect(
+    recorded.some(
+      (c: any) => c.cmd === "studio" && c.args.op === "input" && c.args.v === "keyevent 24",
+    ),
+  ).toBe(true);
+  expect(
+    recorded.some(
+      (c: any) => c.cmd === "studio" && c.args.op === "input" && c.args.v === "keyevent 4",
+    ),
+  ).toBe(true);
+  expect(recorded.some((c: any) => c.cmd === "take_screenshot")).toBe(true);
+  expect(
+    recorded.some(
+      (c: any) => c.cmd === "studio" && c.args.op === "input_text" && c.args.v === "hello soalth",
+    ),
+  ).toBe(true);
+  expect(
+    recorded.some(
+      (c: any) => c.cmd === "studio" && c.args.op === "open_url" && c.args.v === "myapp://checkout/42",
+    ),
+  ).toBe(true);
+});
+
+test("Workspace MCP & API Server: endpoint, tool count, and 7 popular AI client configs", async ({
+  page,
+}) => {
+  await page.getByText("Workspace", { exact: true }).click();
+  await expect(page.getByText("MCP & API Server")).toBeVisible();
+  await expect(page.getByText("23 tools · 4 resources")).toBeVisible();
+
+  const codeBox = page.locator(".ws-mcp-code");
+  const targetBox = page.locator(".ws-mcp-target");
+
+  // Default: Claude Code
+  await expect(codeBox).toContainText("claude mcp add --transport http soalth");
+  await expect(targetBox).toHaveText("Terminal CLI");
+
+  // Codex (TOML)
+  await page.getByRole("tab", { name: "Codex" }).click();
+  await expect(codeBox).toContainText("[mcp_servers.soalth]");
+  await expect(codeBox).toContainText("http_headers");
+  await expect(targetBox).toHaveText("~/.codex/config.toml");
+
+  // OpenCode (opencode.json)
+  await page.getByRole("tab", { name: "OpenCode" }).click();
+  await expect(codeBox).toContainText("opencode.ai/config.json");
+  await expect(codeBox).toContainText("\"type\": \"remote\"");
+  await expect(targetBox).toHaveText("opencode.json");
+
+  // Cursor
+  await page.getByRole("tab", { name: "Cursor" }).click();
+  await expect(codeBox).toContainText("\"mcpServers\"");
+  await expect(targetBox).toHaveText(".cursor/mcp.json");
+
+  // VS Code
+  await page.getByRole("tab", { name: "VS Code" }).click();
+  await expect(codeBox).toContainText("\"servers\"");
+  await expect(codeBox).toContainText("\"type\": \"http\"");
+  await expect(targetBox).toHaveText(".vscode/mcp.json");
+
+  // Antigravity
+  await page.getByRole("tab", { name: "Antigravity" }).click();
+  await expect(codeBox).toContainText("\"serverUrl\"");
+  await expect(targetBox).toHaveText("mcp_config.json");
+
+  // Claude Desktop (Stdio)
+  await page.getByRole("tab", { name: "Claude Desktop" }).click();
+  await expect(codeBox).toContainText("--mcp-stdio");
+  await expect(targetBox).toHaveText("claude_desktop_config.json");
+});
+
+test("standalone detached Android Display Window (?window=display) renders custom chrome & hardware rail", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.dwCalls = [];
+    // Generate a realistic 9:20 phone-ratio PNG (360x800) to exercise vertical fit & scrollbar absence
+    let cachedPng = "";
+    const getPhonePng = () => {
+      if (cachedPng) return cachedPng;
+      const c = document.createElement("canvas");
+      c.width = 360;
+      c.height = 800;
+      const ctx = c.getContext("2d")!;
+      ctx.fillStyle = "#141820";
+      ctx.fillRect(0, 0, 360, 800);
+      ctx.fillStyle = "#e85d3a";
+      ctx.fillRect(28, 60, 304, 120);
+      ctx.fillStyle = "#ffffff";
+      ctx.font = "bold 24px sans-serif";
+      ctx.fillText("Pixel 9 Pro", 46, 130);
+      cachedPng = c.toDataURL("image/png").split(",")[1];
+      return cachedPng;
+    };
+    w.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args: any) => {
+        w.dwCalls.push({ cmd, args });
+        if (cmd === "list_devices")
+          return [
+            {
+              id: "pixel_detached",
+              display_name: "Pixel_9_Pro",
+              status: "running",
+              port: 5556,
+              api_level: 34,
+              profile: "pixel_9_pro",
+              fingerprint_profile: "Google Pixel 9 Pro",
+            },
+          ];
+        if (cmd === "studio" && args.op === "frame") return getPhonePng();
+        if (cmd === "studio" && args.op === "input") return "OK";
+        if (cmd === "studio" && args.op === "input_text") return "OK";
+        return null;
+      },
+    };
+  });
+
+  await page.setViewportSize({ width: 396, height: 756 });
+  await page.goto("/?window=display&id=pixel_detached&name=Pixel_9_Pro&port=5556");
+  // Must render standalone floating window, NOT main Soalth sidebar
+  await expect(page.locator(".dw-root")).toBeVisible();
+  await expect(page.locator(".app-sidebar")).toHaveCount(0);
+  await expect(page.locator(".dw-device-name")).toHaveText("Pixel_9_Pro");
+  await expect(page.locator(".disp-shell.detached")).toBeVisible();
+  await expect(page.locator(".disp-shell.detached .disp-bar")).toHaveCount(0);
+  await expect(page.locator(".disp-chassis img")).toBeVisible();
+
+  // Verify zero vertical or horizontal scrollbar at both default (396x756) and tall (460x936) window sizes
+  for (const vp of [
+    { width: 396, height: 756 },
+    { width: 460, height: 936 },
+  ]) {
+    await page.setViewportSize(vp);
+    const scrollMetrics = await page.locator(".disp-viewport").evaluate((el) => {
+      const style = getComputedStyle(el);
+      return {
+        overflowY: style.overflowY,
+        overflowX: style.overflowX,
+        scrollHeight: el.scrollHeight,
+        clientHeight: el.clientHeight,
+        scrollWidth: el.scrollWidth,
+        clientWidth: el.clientWidth,
+      };
+    });
+    expect(scrollMetrics.overflowY).toBe("hidden");
+    expect(scrollMetrics.scrollHeight).toBeLessThanOrEqual(scrollMetrics.clientHeight);
+    expect(scrollMetrics.scrollWidth).toBeLessThanOrEqual(scrollMetrics.clientWidth);
+  }
+  await page.setViewportSize({ width: 396, height: 756 });
+  await page.screenshot({ path: ".test-results/display-detached-live.png" });
+
+  // Fixed 60 FPS only (no FPS cycler button), Pin toggle, and icon-only hardware rail work cleanly
+  await expect(page.locator(".dw-fps-pill")).toHaveCount(0);
+
+  await page.getByTitle("Pin always on top").click();
+  await expect(page.getByTitle("Unpin always on top")).toBeVisible();
+  await page.getByTitle("Power / Wake").click();
+  await page.getByTitle("Back").click();
+
+  // Direct keyboard typing in detached window forwards uppercase, @, symbols, and Space
+  await page.keyboard.press("Shift+A");
+  await page.keyboard.press("@");
+  await page.keyboard.press("!");
+  await page.keyboard.press("Space");
+
+  const calls = await page.evaluate(() => (window as any).dwCalls);
+  expect(
+    calls.some(
+      (c: any) =>
+        c.cmd === "studio" &&
+        c.args.op === "input" &&
+        c.args.v === "keyevent KEYCODE_POWER",
+    ),
+  ).toBe(true);
+  expect(
+    calls.some(
+      (c: any) =>
+        c.cmd === "studio" && c.args.op === "input_text" && c.args.v === "A",
+    ),
+  ).toBe(true);
+  expect(
+    calls.some(
+      (c: any) =>
+        c.cmd === "studio" && c.args.op === "input_text" && c.args.v === "@",
+    ),
+  ).toBe(true);
+  expect(
+    calls.some(
+      (c: any) =>
+        c.cmd === "studio" && c.args.op === "input_text" && c.args.v === "!",
+    ),
+  ).toBe(true);
+  expect(
+    calls.some(
+      (c: any) =>
+        c.cmd === "studio" &&
+        c.args.op === "input" &&
+        c.args.v === "keyevent KEYCODE_SPACE",
+    ),
+  ).toBe(true);
+});
+
+test("detached Display Window recovers offline device via Restart & shows emulator log", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.dwCalls = [];
+    w.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args: any) => {
+        w.dwCalls.push({ cmd, args });
+        if (cmd === "list_devices")
+          return [
+            {
+              id: "testchess",
+              display_name: "TestChess",
+              status: "offline",
+              port: 5554,
+              api_level: 35,
+              profile: "Pixel 8",
+              fingerprint_profile: "Pixel 8",
+            },
+          ];
+        if (cmd === "studio" && args.op === "emu_log")
+          return {
+            summary: "ERROR | GPU driver failed to initialize headless context.",
+            tail: "ERROR | GPU driver failed to initialize headless context.",
+          };
+        return null;
+      },
+    };
+  });
+
+  await page.setViewportSize({ width: 396, height: 756 });
+  await page.goto("/?window=display&id=testchess&name=TestChess&port=5554");
+  await expect(page.getByText("Device is offline")).toBeVisible();
+  await expect(page.locator(".dw-boot-error")).toContainText("GPU driver failed");
+  await expect(page.getByRole("button", { name: "Restart device" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Force Stop" })).toBeVisible();
+  await page.screenshot({ path: ".test-results/display-offline-recovery.png" });
+
+  await page.getByRole("button", { name: "Restart device" }).click();
+  const calls = await page.evaluate(() => (window as any).dwCalls);
+  expect(
+    calls.some(
+      (c: any) =>
+        c.cmd === "operation" &&
+        c.args.op === "start" &&
+        c.args.id === "testchess" &&
+        c.args.v?.restart === true,
+    ),
+  ).toBe(true);
+});
+
+test("Settings Uninstall & Clean Up modal: defaults, sizes, and clean_uninstall IPC", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.uninstallCalls = [];
+    w.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args: any) => {
+        w.uninstallCalls.push({ cmd, args });
+        if (cmd === "plugin:dialog|message") return "Ok";
+        if (cmd.startsWith("plugin:dialog|")) return true;
+        if (cmd === "list_devices") return [];
+        if (cmd === "list_profiles") return [];
+        if (cmd === "get_config")
+          return {
+            sdk_path: "C:\\Users\\Admin\\AppData\\Local\\Android\\Sdk",
+            devices_dir: "C:\\Users\\Admin\\AppData\\Local\\soalth\\devices",
+            api_server_port: 8742,
+            default_headless: false,
+            auto_start_api: false,
+            default_api_level: 35,
+            default_abi: "x86_64",
+            default_tag: "google_apis_playstore",
+          };
+        if (cmd === "studio" && args.op === "uninstall_plan")
+          return {
+            platform: "windows",
+            runningDevices: 1,
+            androidStudioDetected: false,
+            msiProductCode: "{E8F4A912-3C7B-4D1E-9A56-7B2C1D8E4F01}",
+            items: {
+              devices: {
+                exists: true,
+                path: "C:\\Users\\Admin\\AppData\\Local\\soalth\\devices",
+                bytes: 2_684_354_560,
+                count: 2,
+                avdPointers: 2,
+              },
+              appData: {
+                exists: true,
+                paths: [
+                  "C:\\Users\\Admin\\AppData\\Local\\soalth",
+                  "C:\\Users\\Admin\\AppData\\Roaming\\soalth",
+                ],
+                bytes: 18_874_368,
+              },
+              systemImages: {
+                exists: true,
+                path: "C:\\Users\\Admin\\AppData\\Local\\Android\\Sdk\\system-images",
+                bytes: 1_932_735_283,
+                count: 1,
+              },
+              androidSdk: {
+                exists: true,
+                path: "C:\\Users\\Admin\\AppData\\Local\\Android\\Sdk",
+                bytes: 3_435_973_836,
+                sharedWarning: false,
+              },
+              appUninstall: {
+                available: true,
+                method: "msiexec",
+                detail:
+                  "Windows Installer removes soalth.exe, Start Menu shortcut, and Apps & Features registry",
+              },
+            },
+          };
+        if (cmd === "studio" && args.op === "clean_uninstall")
+          return {
+            removed: [
+              "Stopped running emulators and ADB daemon",
+              "Removed Soalth virtual devices (AVDs)",
+              "Removed Android SDK",
+              "Removed Soalth data, settings, and cache",
+            ],
+            warnings: [],
+            launchedUninstaller: true,
+            nextStep:
+              "Windows Installer opened — confirm Yes to remove Soalth and its registry entries.",
+            exiting: true,
+          };
+        return null;
+      },
+    };
+  });
+
+  await page.setViewportSize({ width: 1180, height: 760 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Settings" }).click();
+  await expect(page.getByRole("button", { name: /Uninstall & Clean Up/i })).toBeVisible();
+  await page.getByRole("button", { name: /Uninstall & Clean Up/i }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Uninstall & Clean Up" });
+  await expect(dialog).toBeVisible();
+  await expect(dialog.getByText("5.72 GB")).toBeVisible();
+
+  // All 6 checkboxes checked by default when Android Studio is not detected.
+  const checkboxes = dialog.locator('input[type="checkbox"]');
+  await expect(checkboxes).toHaveCount(6);
+  for (let i = 0; i < 6; i++) {
+    await expect(checkboxes.nth(i)).toBeChecked();
+  }
+
+  await page.screenshot({ path: ".test-results/uninstall-cleanup-modal.png" });
+
+  await dialog.getByRole("button", { name: "Clean Up & Uninstall" }).click();
+  await expect(
+    dialog.getByText("Cleanup complete — handing off to OS uninstaller"),
+  ).toBeVisible();
+
+  const calls = await page.evaluate(() => (window as any).uninstallCalls);
+  expect(
+    calls.some(
+      (c: any) =>
+        c.cmd === "studio" &&
+        c.args.op === "clean_uninstall" &&
+        c.args.v?.removeDevices === true &&
+        c.args.v?.removeAppData === true &&
+        c.args.v?.removeAndroidSdk === true &&
+        c.args.v?.uninstallApp === true,
+    ),
+  ).toBe(true);
+});
+
+

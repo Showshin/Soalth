@@ -1,0 +1,2382 @@
+import { useState, useEffect, useRef } from "react";
+import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
+import { open, confirm } from "@tauri-apps/plugin-dialog";
+import {
+  Maximize,
+  Play,
+  Square,
+  ArrowLeft,
+  Circle,
+  Volume1,
+  Volume2,
+  RotateCw,
+  Star,
+  Zap,
+  CheckCircle2,
+  AlertTriangle,
+  Cpu,
+  HardDrive,
+  Server,
+  KeyRound,
+  Copy,
+  Eye,
+  EyeOff,
+  FolderInput,
+  ArchiveRestore,
+  Trash2,
+  SlidersHorizontal,
+  RefreshCw,
+  Download,
+  Terminal,
+  Package,
+  Wrench,
+  Power,
+  Camera,
+  VolumeX,
+  Pause,
+  Keyboard,
+  Link2,
+  ZoomIn,
+  ZoomOut,
+  Send,
+  Plug,
+  ExternalLink,
+} from "lucide-react";
+import { notify, gb, task, studio, Preferences, parseNumericIni } from "../workspace";
+import type { Device } from "./DeviceCard";
+
+function usePoll<T>(fn: () => Promise<T>, interval: number, deps: unknown[]) {
+  const [value, set] = useState<T>();
+  const [error, fail] = useState("");
+  useEffect(() => {
+    let done = false,
+      timer = 0;
+    async function tick() {
+      try {
+        const next = await fn();
+        if (!done) {
+          set(next);
+          fail("");
+        }
+      } catch (e) {
+        if (!done) fail(String(e));
+      }
+      if (!done && interval) timer = window.setTimeout(tick, interval);
+    }
+    set(undefined);
+    tick();
+    return () => {
+      done = true;
+      clearTimeout(timer);
+    };
+  }, deps);
+  return [value, error] as const;
+}
+
+const STREAM_FPS = 60;
+
+export function Screen({
+  id,
+  compact = false,
+  detached = false,
+  port,
+}: {
+  id: string;
+  compact?: boolean;
+  detached?: boolean;
+  port?: number;
+}) {
+  const rate = STREAM_FPS;
+  const [paused, setPaused] = useState(false);
+  const [zoomFull, setZoomFull] = useState(false);
+  const [inputOpen, setInputOpen] = useState(false);
+  const [inputMode, setInputMode] = useState<"text" | "url">("text");
+  const [inputVal, setInputVal] = useState("");
+  const [sending, setSending] = useState(false);
+  const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
+  const [latencyMs, setLatencyMs] = useState<number | null>(null);
+  const [liveFps, setLiveFps] = useState<number | null>(null);
+  const [streamReady, setStreamReady] = useState(false);
+  const [useFallbackPng, setUseFallbackPng] = useState(false);
+  const [streamError, setStreamError] = useState("");
+  const [ripple, setRipple] = useState<{ x: number; y: number; key: number } | null>(null);
+
+  const stageRef = useRef<HTMLDivElement>(null);
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const angle = useRef(0);
+  const start = useRef([0, 0]);
+  const dragging = useRef(false);
+  const lastMoveAt = useRef(0);
+  const lastWheelAt = useRef(0);
+  const lastFrame = useRef<string | undefined>(undefined);
+  const dimsRef = useRef<{ w: number; h: number } | null>(null);
+
+  // Primary path: hardware-accelerated 60 FPS H.264 stream (scrcpy-server v3.1) decoded on GPU via WebCodecs,
+  // with automatic fallback to SLTH raw stream and PNG polling.
+  useEffect(() => {
+    setUseFallbackPng(false);
+    setStreamReady(false);
+    setStreamError("");
+    setLiveFps(null);
+  }, [id]);
+
+  useEffect(() => {
+    if (paused || useFallbackPng) return;
+    let cancelled = false;
+    const abort = new AbortController();
+    const decoderBox: { current: VideoDecoder | null } = { current: null };
+    let pendingFrame: VideoFrame | null = null;
+    let rafId = 0;
+
+    const clearPendingFrame = () => {
+      if (rafId) {
+        cancelAnimationFrame(rafId);
+        rafId = 0;
+      }
+      if (pendingFrame) {
+        try {
+          pendingFrame.close();
+        } catch {}
+        pendingFrame = null;
+      }
+    };
+
+    const closeDecoder = () => {
+      clearPendingFrame();
+      try {
+        if (decoderBox.current && decoderBox.current.state !== "closed") {
+          decoderBox.current.close();
+        }
+      } catch {}
+      decoderBox.current = null;
+    };
+
+    const extractAvcCodec = (spsPps: Uint8Array): string => {
+      for (let i = 0; i + 7 < spsPps.length; i++) {
+        let startLen = 0;
+        if (
+          spsPps[i] === 0 &&
+          spsPps[i + 1] === 0 &&
+          spsPps[i + 2] === 0 &&
+          spsPps[i + 3] === 1
+        ) {
+          startLen = 4;
+        } else if (spsPps[i] === 0 && spsPps[i + 1] === 0 && spsPps[i + 2] === 1) {
+          startLen = 3;
+        }
+        if (startLen > 0) {
+          const nalIdx = i + startLen;
+          if (nalIdx + 3 < spsPps.length && (spsPps[nalIdx] & 0x1f) === 7) {
+            const hex = (n: number) => n.toString(16).padStart(2, "0");
+            return `avc1.${hex(spsPps[nalIdx + 1])}${hex(spsPps[nalIdx + 2])}${hex(spsPps[nalIdx + 3])}`;
+          }
+        }
+      }
+      return "avc1.42E01E";
+    };
+
+    (async () => {
+      let info: { url?: string; token?: string } | null = null;
+      try {
+        info = await studio<{ url?: string; token?: string }>("stream_info", id);
+      } catch {
+        info = null;
+      }
+      if (cancelled) return;
+      if (!info || !info.url || !info.token) {
+        setUseFallbackPng(true);
+        return;
+      }
+
+      const hasWebCodecs =
+        typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
+      const maxDim = compact ? 720 : zoomFull ? 2400 : 1200;
+      const codec = hasWebCodecs ? "h264" : "raw";
+      const streamUrl = `${info.url}/stream/${encodeURIComponent(id)}?codec=${codec}&max=${maxDim}&token=${encodeURIComponent(info.token)}`;
+
+      try {
+        const res = await fetch(streamUrl, { signal: abort.signal });
+        if (!res.ok || !res.body) {
+          if (!cancelled) setUseFallbackPng(true);
+          return;
+        }
+        const reader = res.body.getReader();
+        let buf = new Uint8Array(2 * 1024 * 1024);
+        let bufLen = 0;
+        let imgData: ImageData | null = null;
+        let spsPps: Uint8Array | null = null;
+        let decoderConfigured = false;
+        let needKeyFrame = true;
+        let chunkSeq = 1;
+        const decodeStartMap = new Map<number, number>();
+        let frameCount = 0;
+        let fpsWindowStart = performance.now();
+        let lastRawAt = performance.now();
+        let readyNotified = false;
+        let latestLatency = 0;
+        let cachedCtx: CanvasRenderingContext2D | null = null;
+        let cachedCanvas: HTMLCanvasElement | null = null;
+
+        const appendChunk = (chunk: Uint8Array) => {
+          const needed = bufLen + chunk.length;
+          if (needed > buf.length) {
+            const next = new Uint8Array(Math.max(needed, buf.length * 2));
+            next.set(buf.subarray(0, bufLen), 0);
+            buf = next;
+          }
+          buf.set(chunk, bufLen);
+          bufLen = needed;
+        };
+
+        const consume = (count: number) => {
+          if (count >= bufLen) {
+            bufLen = 0;
+          } else {
+            buf.copyWithin(0, count, bufLen);
+            bufLen -= count;
+          }
+        };
+
+        const isPacketMagic = (offset: number) =>
+          buf[offset] === 0x53 &&
+          buf[offset + 1] === 0x4c &&
+          ((buf[offset + 2] === 0x48 && buf[offset + 3] === 0x32) || // "SLH2"
+            (buf[offset + 2] === 0x54 && buf[offset + 3] === 0x48)); // "SLTH"
+
+        const paintPendingFrame = () => {
+          rafId = 0;
+          const vf = pendingFrame;
+          pendingFrame = null;
+          if (!vf) return;
+          if (cancelled) {
+            vf.close();
+            return;
+          }
+          const dw = vf.displayWidth || vf.codedWidth;
+          const dh = vf.displayHeight || vf.codedHeight;
+          const canvas = canvasRef.current;
+          if (canvas && dw > 0 && dh > 0) {
+            if (canvas.width !== dw || canvas.height !== dh) {
+              canvas.width = dw;
+              canvas.height = dh;
+            }
+            if (cachedCanvas !== canvas || !cachedCtx) {
+              cachedCanvas = canvas;
+              cachedCtx = canvas.getContext("2d", {
+                alpha: false,
+                desynchronized: true,
+              });
+            }
+            if (cachedCtx) {
+              cachedCtx.drawImage(vf, 0, 0, dw, dh);
+            }
+          }
+          vf.close();
+          if (
+            dw > 0 &&
+            dh > 0 &&
+            (!dimsRef.current ||
+              dimsRef.current.w !== dw ||
+              dimsRef.current.h !== dh)
+          ) {
+            dimsRef.current = { w: dw, h: dh };
+            setDims({ w: dw, h: dh });
+          }
+        };
+
+        const ensureH264Decoder = (codecStr: string, w: number, h: number) => {
+          clearPendingFrame();
+          closeDecoder();
+          const dec = new VideoDecoder({
+            output: (vf) => {
+              if (cancelled) {
+                vf.close();
+                return;
+              }
+              const sentAt = decodeStartMap.get(vf.timestamp);
+              decodeStartMap.delete(vf.timestamp);
+              const now = performance.now();
+              if (sentAt !== undefined) {
+                latestLatency = Math.max(1, Math.round(now - sentAt));
+              }
+              // Coalesce burst frames so only the newest decoded GPU frame blits on vsync.
+              if (pendingFrame) {
+                pendingFrame.close();
+              }
+              pendingFrame = vf;
+              if (!rafId) {
+                rafId = requestAnimationFrame(paintPendingFrame);
+              }
+              if (!readyNotified) {
+                readyNotified = true;
+                setStreamReady(true);
+                setStreamError("");
+                if (latestLatency > 0) setLatencyMs(latestLatency);
+              }
+              frameCount++;
+              if (now - fpsWindowStart >= 500) {
+                setLiveFps(
+                  Math.min(
+                    60,
+                    Math.round((frameCount * 1000) / (now - fpsWindowStart)),
+                  ),
+                );
+                if (latestLatency > 0) setLatencyMs(latestLatency);
+                frameCount = 0;
+                fpsWindowStart = now;
+              }
+            },
+            error: () => {
+              decoderConfigured = false;
+              needKeyFrame = true;
+            },
+          });
+          const baseCfg: VideoDecoderConfig = {
+            codec: codecStr,
+            codedWidth: w,
+            codedHeight: h,
+            optimizeForLatency: true,
+            hardwareAcceleration: "prefer-hardware",
+          };
+          try {
+            dec.configure(baseCfg);
+          } catch {
+            dec.configure({
+              ...baseCfg,
+              hardwareAcceleration: "no-preference",
+            });
+          }
+          decoderBox.current = dec;
+          decoderConfigured = true;
+          needKeyFrame = true;
+        };
+
+        while (!cancelled) {
+          const { value, done } = await reader.read();
+          if (done || !value) break;
+          appendChunk(value);
+
+          while (bufLen >= 24) {
+            if (!isPacketMagic(0)) {
+              let idx = -1;
+              for (let i = 1; i <= bufLen - 4; i++) {
+                if (isPacketMagic(i)) {
+                  idx = i;
+                  break;
+                }
+              }
+              consume(idx >= 0 ? idx : bufLen);
+              if (bufLen < 24) break;
+            }
+            const isH264 = buf[2] === 0x48 && buf[3] === 0x32;
+            const view = new DataView(buf.buffer, buf.byteOffset, 24);
+            const f1 = view.getUint32(4, true);
+            const f2 = view.getUint32(8, true);
+            const f3 = view.getUint32(12, true);
+            const f4 = view.getUint32(16, true);
+            const payloadLen = view.getUint32(20, true);
+            const totalLen = 24 + payloadLen;
+            if (bufLen < totalLen) break;
+
+            if (isH264 && hasWebCodecs) {
+              const videoW = f1;
+              const videoH = f2;
+              const flags = f3;
+              const isConfig = (flags & 1) !== 0;
+              const isKey = (flags & 2) !== 0;
+              const payload = buf.subarray(24, totalLen);
+
+              if (isConfig) {
+                spsPps = new Uint8Array(payload);
+                const codecStr = extractAvcCodec(spsPps);
+                try {
+                  ensureH264Decoder(codecStr, videoW, videoH);
+                } catch {
+                  decoderConfigured = false;
+                }
+              } else if (
+                decoderConfigured &&
+                decoderBox.current &&
+                decoderBox.current.state === "configured"
+              ) {
+                if (!needKeyFrame || isKey) {
+                  let chunkData: Uint8Array;
+                  if (isKey && spsPps) {
+                    chunkData = new Uint8Array(spsPps.length + payload.length);
+                    chunkData.set(spsPps, 0);
+                    chunkData.set(payload, spsPps.length);
+                  } else {
+                    chunkData = new Uint8Array(payload);
+                  }
+                  const ts = chunkSeq++ * 16666;
+                  if (decodeStartMap.size > 120) decodeStartMap.clear();
+                  decodeStartMap.set(ts, performance.now());
+                  try {
+                    decoderBox.current.decode(
+                      new EncodedVideoChunk({
+                        type: isKey ? "key" : "delta",
+                        timestamp: ts,
+                        data: chunkData,
+                      }),
+                    );
+                    if (isKey) needKeyFrame = false;
+                  } catch {
+                    needKeyFrame = true;
+                  }
+                }
+              }
+              consume(totalLen);
+            } else {
+              // Raw RGBA fallback packet ("SLTH")
+              const natW = f1;
+              const natH = f2;
+              const dispW = f3;
+              const dispH = f4;
+              const hasNewer =
+                bufLen >= totalLen + 24 && isPacketMagic(totalLen);
+              if (!hasNewer) {
+                const canvas = canvasRef.current;
+                if (
+                  canvas &&
+                  dispW > 0 &&
+                  dispH > 0 &&
+                  payloadLen === dispW * dispH * 4
+                ) {
+                  if (canvas.width !== dispW || canvas.height !== dispH) {
+                    canvas.width = dispW;
+                    canvas.height = dispH;
+                    imgData = null;
+                  }
+                  const ctx = canvas.getContext("2d", { alpha: false });
+                  if (ctx) {
+                    if (
+                      !imgData ||
+                      imgData.width !== dispW ||
+                      imgData.height !== dispH
+                    ) {
+                      imgData = ctx.createImageData(dispW, dispH);
+                    }
+                    imgData.data.set(buf.subarray(24, totalLen));
+                    ctx.putImageData(imgData, 0, 0);
+                  }
+                }
+                if (
+                  !dimsRef.current ||
+                  dimsRef.current.w !== natW ||
+                  dimsRef.current.h !== natH
+                ) {
+                  dimsRef.current = { w: natW, h: natH };
+                  setDims({ w: natW, h: natH });
+                }
+                const now = performance.now();
+                setLatencyMs(Math.round(now - lastRawAt));
+                lastRawAt = now;
+                setStreamReady(true);
+                setStreamError("");
+                frameCount++;
+                if (now - fpsWindowStart >= 1000) {
+                  setLiveFps(
+                    Math.round((frameCount * 1000) / (now - fpsWindowStart)),
+                  );
+                  frameCount = 0;
+                  fpsWindowStart = now;
+                }
+              }
+              consume(totalLen);
+            }
+          }
+        }
+        closeDecoder();
+        if (!cancelled) {
+          setUseFallbackPng(true);
+        }
+      } catch (e) {
+        closeDecoder();
+        if (!cancelled && !abort.signal.aborted) {
+          setStreamError(String(e));
+          setUseFallbackPng(true);
+        }
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+      abort.abort();
+      closeDecoder();
+    };
+  }, [id, rate, paused, compact, zoomFull, useFallbackPng]);
+
+  // Fallback path: PNG polling (used in Playwright mock tests or if stream unavailable).
+  const [polledFrame, pngError] = usePoll(
+    async () => {
+      if (!useFallbackPng) return undefined as unknown as string;
+      const t0 = performance.now();
+      const f = await studio<string>("frame", id);
+      setLatencyMs(Math.round(performance.now() - t0));
+      return f;
+    },
+    paused || !useFallbackPng ? 0 : Math.max(16, Math.round(1000 / rate)),
+    [id, rate, paused, useFallbackPng],
+  );
+
+  if (polledFrame) lastFrame.current = polledFrame;
+  const frame = useFallbackPng
+    ? polledFrame || (paused ? lastFrame.current : undefined)
+    : undefined;
+  const isLive = useFallbackPng ? !!frame : streamReady;
+  const error = useFallbackPng ? pngError : streamError;
+
+  const sendInput = (cmd: string) =>
+    studio("input", id, cmd).catch((e) => notify(e, "error"));
+
+  const sendTouchQuiet = (cmd: string) => {
+    studio("input", id, cmd).catch(() => {});
+  };
+
+  const takeShot = async () => {
+    try {
+      const saved = await invoke<string>("take_screenshot", { id });
+      notify(saved ? `Saved screenshot: ${saved}` : "Screenshot saved", "success");
+    } catch (e) {
+      notify(e, "error");
+    }
+  };
+
+  const rotateScreen = () => {
+    invoke("adb_shell", {
+      id,
+      cmd: "wm user-rotation lock " + (angle.current = (angle.current + 1) % 4),
+    })
+      .then(() => notify("Rotated display 90°", "info"))
+      .catch((e) => notify(e, "error"));
+  };
+
+  const submitQuickInput = async () => {
+    const val = inputVal.trim();
+    if (!val || sending) return;
+    setSending(true);
+    try {
+      if (inputMode === "text") {
+        await studio("input_text", id, val);
+        notify("Sent text to device", "success");
+      } else {
+        await studio("open_url", id, val);
+        notify("Opened URL on device", "success");
+      }
+      setInputVal("");
+    } catch (e) {
+      notify(e, "error");
+    } finally {
+      setSending(false);
+    }
+  };
+
+  const point = (e: React.PointerEvent<HTMLElement> | React.WheelEvent<HTMLElement>) => {
+    const el = e.currentTarget;
+    const r = el.getBoundingClientRect();
+    const natW =
+      dimsRef.current?.w ||
+      (el instanceof HTMLImageElement ? el.naturalWidth : 0) ||
+      (el instanceof HTMLCanvasElement ? el.width : 0) ||
+      Math.round(r.width) ||
+      1;
+    const natH =
+      dimsRef.current?.h ||
+      (el instanceof HTMLImageElement ? el.naturalHeight : 0) ||
+      (el instanceof HTMLCanvasElement ? el.height : 0) ||
+      Math.round(r.height) ||
+      1;
+    return [
+      Math.max(0, Math.min(natW, Math.round(((e.clientX - r.left) * natW) / Math.max(1, r.width)))),
+      Math.max(0, Math.min(natH, Math.round(((e.clientY - r.top) * natH) / Math.max(1, r.height)))),
+      Math.round(natW),
+      Math.round(natH),
+    ] as const;
+  };
+
+  const handleCanvasPointerDown = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (e.button !== 0) return;
+    stageRef.current?.focus();
+    e.currentTarget.setPointerCapture(e.pointerId);
+    const [x, y, w, h] = point(e);
+    start.current = [x, y];
+    dragging.current = true;
+    lastMoveAt.current = performance.now();
+    const rect = e.currentTarget.getBoundingClientRect();
+    setRipple({
+      x: e.clientX - rect.left,
+      y: e.clientY - rect.top,
+      key: Date.now(),
+    });
+    sendTouchQuiet(`down ${x} ${y} ${w} ${h}`);
+  };
+
+  const handleCanvasPointerMove = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragging.current) return;
+    const now = performance.now();
+    if (now - lastMoveAt.current < 16) return;
+    lastMoveAt.current = now;
+    const [x, y, w, h] = point(e);
+    sendTouchQuiet(`move ${x} ${y} ${w} ${h}`);
+  };
+
+  const handleCanvasPointerUp = (e: React.PointerEvent<HTMLCanvasElement>) => {
+    if (!dragging.current) return;
+    dragging.current = false;
+    try {
+      e.currentTarget.releasePointerCapture(e.pointerId);
+    } catch {}
+    const [x, y, w, h] = point(e);
+    const [ax, ay] = start.current;
+    sendTouchQuiet(`up ${x} ${y} ${w} ${h} ${ax} ${ay}`);
+  };
+
+  const handleWheel = (e: React.WheelEvent<HTMLElement>) => {
+    if (!isLive) return;
+    const now = performance.now();
+    const [x, y, w, h] = point(e);
+    if (!useFallbackPng) {
+      if (now - lastWheelAt.current < 16) return;
+      lastWheelAt.current = now;
+      const hs = e.deltaX === 0 ? 0 : e.deltaX > 0 ? -0.5 : 0.5;
+      const vs = e.deltaY === 0 ? 0 : e.deltaY > 0 ? -0.5 : 0.5;
+      sendTouchQuiet(`scroll ${x} ${y} ${w} ${h} ${hs} ${vs}`);
+      return;
+    }
+    if (now - lastWheelAt.current < 90) return;
+    lastWheelAt.current = now;
+    const delta = Math.round(Math.min(h * 0.25, Math.max(120, Math.abs(e.deltaY) * 2.4)));
+    const y2 =
+      e.deltaY > 0
+        ? Math.max(20, y - delta)
+        : Math.min(h - 20, y + delta);
+    sendTouchQuiet(`swipe ${x} ${y} ${x} ${y2} 110`);
+  };
+
+  const dispatchKey = (e: KeyboardEvent | React.KeyboardEvent) => {
+    if (
+      e.target instanceof HTMLInputElement ||
+      e.target instanceof HTMLTextAreaElement ||
+      (e.target instanceof HTMLElement && e.target.isContentEditable)
+    ) {
+      return;
+    }
+    if ("isComposing" in e && e.isComposing) return;
+
+    // Ctrl+V / Cmd+V pastes clipboard text straight into the active Android field
+    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
+      e.preventDefault();
+      navigator.clipboard
+        ?.readText()
+        .then((txt) => {
+          const clean = txt.replace(/[\r\n]+/g, " ");
+          if (clean) {
+            studio("input_text", id, clean).catch((err) => notify(err, "error"));
+          }
+        })
+        .catch(() => {});
+      return;
+    }
+
+    const code: Record<string, string> = {
+      Enter: "ENTER",
+      Backspace: "DEL",
+      Delete: "FORWARD_DEL",
+      Tab: "TAB",
+      " ": "SPACE",
+      Escape: "BACK",
+      ArrowLeft: "DPAD_LEFT",
+      ArrowRight: "DPAD_RIGHT",
+      ArrowUp: "DPAD_UP",
+      ArrowDown: "DPAD_DOWN",
+      Home: "MOVE_HOME",
+      End: "MOVE_END",
+      PageUp: "PAGE_UP",
+      PageDown: "PAGE_DOWN",
+    };
+    const mapped = code[e.key];
+    if (mapped && !e.metaKey && !e.ctrlKey && !e.altKey) {
+      e.preventDefault();
+      sendInput("keyevent KEYCODE_" + mapped);
+      return;
+    }
+
+    // All printable characters (uppercase A-Z, lowercase a-z, 0-9, @, symbols, and Unicode via Shift/AltGr/IME)
+    if (e.key.length === 1 && !e.metaKey && (!e.ctrlKey || e.altKey)) {
+      const ch = e.key.charCodeAt(0);
+      if (ch >= 0x21 && ch !== 0x7f) {
+        e.preventDefault();
+        studio("input_text", id, e.key).catch((err) => notify(err, "error"));
+      }
+    }
+  };
+
+  const dispatchKeyRef = useRef(dispatchKey);
+  dispatchKeyRef.current = dispatchKey;
+
+  useEffect(() => {
+    if (!detached || !isLive) return;
+    const onWinKey = (e: KeyboardEvent) => dispatchKeyRef.current(e);
+    window.addEventListener("keydown", onWinKey);
+    return () => window.removeEventListener("keydown", onWinKey);
+  }, [detached, isLive]);
+
+  const orientation = dims
+    ? dims.w > dims.h
+      ? "Landscape"
+      : "Portrait"
+    : null;
+  const iconOnlyRail = compact || detached;
+
+  return (
+    <div
+      ref={stageRef}
+      className={`disp-shell ${compact ? "compact" : ""} ${detached ? "detached" : ""}`}
+      tabIndex={0}
+      onKeyDown={detached ? undefined : dispatchKey}
+    >
+      {/* ── Top Telemetry & Stream Strip (in-app Display tab only) ── */}
+      {!compact && !detached && (
+        <div className="disp-bar">
+          <div className="disp-bar-left">
+            <span
+              className={`disp-live-pill ${paused ? "paused" : isLive ? "live" : ""}`}
+            >
+              <span className="disp-live-dot" />
+              {paused ? "PAUSED" : isLive ? "LIVE" : "CONNECTING"}
+            </span>
+            {dims && (
+              <span className="disp-meta-chip">
+                {dims.w} × {dims.h} · {orientation}
+              </span>
+            )}
+            {liveFps !== null && !paused && isLive && (
+              <span className="disp-meta-chip">{liveFps} FPS</span>
+            )}
+            {latencyMs !== null && !paused && isLive && (
+              <span className="disp-meta-chip">{latencyMs} ms</span>
+            )}
+            {port ? (
+              <span className="disp-meta-chip">emulator-{port}</span>
+            ) : null}
+          </div>
+
+          <div className="disp-bar-right">
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              title={paused ? "Resume stream" : "Pause stream"}
+              onClick={() => setPaused((p) => !p)}
+            >
+              {paused ? <Play size={13} /> : <Pause size={13} />}
+              {paused ? "Resume" : "Pause"}
+            </button>
+
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              title={zoomFull ? "Fit to stage" : "Actual size"}
+              onClick={() => setZoomFull((z) => !z)}
+            >
+              {zoomFull ? <ZoomOut size={13} /> : <ZoomIn size={13} />}
+              {zoomFull ? "Fit" : "1:1"}
+            </button>
+
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              title="Open detached Android display window"
+              onClick={() =>
+                invoke("open_display_window", { id }).catch((e) =>
+                  notify(e, "error"),
+                )
+              }
+            >
+              <ExternalLink size={13} />
+              Pop out
+            </button>
+
+            <button
+              type="button"
+              className="btn-secondary btn-sm"
+              title="Fullscreen"
+              onClick={() =>
+                document.fullscreenElement
+                  ? document.exitFullscreen()
+                  : stageRef.current?.requestFullscreen()
+              }
+            >
+              <Maximize size={13} />
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* ── Main Matte Viewport + Vertical Hardware Side Rail ── */}
+      <div className="disp-stage">
+        <div className={`disp-viewport ${zoomFull ? "zoom-full" : ""}`}>
+          {error && !isLive ? (
+            <div className="disp-status-msg error">{error}</div>
+          ) : useFallbackPng ? (
+            !frame ? (
+              <div className="disp-status-msg">
+                <span className="spinner" />
+                <span>Connecting to Android display…</span>
+              </div>
+            ) : (
+              <div className="disp-chassis">
+                <img
+                  draggable={false}
+                  alt={id}
+                  src={"data:image/png;base64," + frame}
+                  onLoad={(e) => {
+                    const el = e.currentTarget;
+                    if (
+                      el.naturalWidth &&
+                      el.naturalHeight &&
+                      (!dims ||
+                        dims.w !== el.naturalWidth ||
+                        dims.h !== el.naturalHeight)
+                    ) {
+                      dimsRef.current = { w: el.naturalWidth, h: el.naturalHeight };
+                      setDims({ w: el.naturalWidth, h: el.naturalHeight });
+                    }
+                  }}
+                  onPointerDown={(e) => {
+                    stageRef.current?.focus();
+                    const [px, py] = point(e);
+                    start.current = [px, py];
+                    const rect = e.currentTarget.getBoundingClientRect();
+                    setRipple({
+                      x: e.clientX - rect.left,
+                      y: e.clientY - rect.top,
+                      key: Date.now(),
+                    });
+                  }}
+                  onPointerUp={(e) => {
+                    const [x, y] = point(e),
+                      [a, b] = start.current;
+                    sendInput(
+                      Math.hypot(x - a, y - b) < 15
+                        ? "tap " + x + " " + y
+                        : ["swipe", a, b, x, y, 240].join(" "),
+                    );
+                  }}
+                  onWheel={handleWheel}
+                />
+                {ripple && (
+                  <span
+                    key={ripple.key}
+                    className="disp-ripple"
+                    style={{ left: ripple.x, top: ripple.y }}
+                    onAnimationEnd={() => setRipple(null)}
+                  />
+                )}
+              </div>
+            )
+          ) : (
+            <>
+              {!streamReady && (
+                <div className="disp-status-msg">
+                  <span className="spinner" />
+                  <span>Connecting to Android display…</span>
+                </div>
+              )}
+              <div
+                className="disp-chassis"
+                style={streamReady ? undefined : { display: "none" }}
+              >
+                <canvas
+                  ref={canvasRef}
+                  aria-label={id}
+                  onPointerDown={handleCanvasPointerDown}
+                  onPointerMove={handleCanvasPointerMove}
+                  onPointerUp={handleCanvasPointerUp}
+                  onPointerCancel={handleCanvasPointerUp}
+                  onWheel={handleWheel}
+                />
+                {ripple && (
+                  <span
+                    key={ripple.key}
+                    className="disp-ripple"
+                    style={{ left: ripple.x, top: ripple.y }}
+                    onAnimationEnd={() => setRipple(null)}
+                  />
+                )}
+              </div>
+            </>
+          )}
+        </div>
+
+        {/* Vertical Tactile Hardware Control Rail */}
+        <aside className="disp-rail" aria-label="Hardware controls">
+          <div className="disp-rail-group">
+            {!iconOnlyRail && <span className="disp-rail-label">SYS</span>}
+            <button
+              type="button"
+              className="disp-rail-btn"
+              title="Power / Wake"
+              onClick={() => sendInput("keyevent KEYCODE_POWER")}
+            >
+              <Power size={15} />
+              {!iconOnlyRail && <span>Power</span>}
+            </button>
+            <button
+              type="button"
+              className="disp-rail-btn"
+              title="Capture screenshot"
+              onClick={takeShot}
+            >
+              <Camera size={15} />
+              {!iconOnlyRail && <span>Shot</span>}
+            </button>
+            <button
+              type="button"
+              className="disp-rail-btn"
+              title="Rotate 90°"
+              onClick={rotateScreen}
+            >
+              <RotateCw size={15} />
+              {!iconOnlyRail && <span>Rotate</span>}
+            </button>
+          </div>
+
+          {!compact && (
+            <div className="disp-rail-group">
+              {!iconOnlyRail && <span className="disp-rail-label">VOL</span>}
+              <button
+                type="button"
+                className="disp-rail-btn"
+                title="Volume up"
+                onClick={() => sendInput("keyevent 24")}
+              >
+                <Volume2 size={15} />
+                {!iconOnlyRail && <span>Vol +</span>}
+              </button>
+              <button
+                type="button"
+                className="disp-rail-btn"
+                title="Volume down"
+                onClick={() => sendInput("keyevent 25")}
+              >
+                <Volume1 size={15} />
+                {!iconOnlyRail && <span>Vol −</span>}
+              </button>
+              {!detached && (
+                <button
+                  type="button"
+                  className="disp-rail-btn"
+                  title="Mute audio"
+                  onClick={() => sendInput("keyevent 164")}
+                >
+                  <VolumeX size={15} />
+                  <span>Mute</span>
+                </button>
+              )}
+            </div>
+          )}
+
+          <div className="disp-rail-group">
+            {!iconOnlyRail && <span className="disp-rail-label">NAV</span>}
+            <button
+              type="button"
+              className="disp-rail-btn"
+              title="Back"
+              onClick={() => sendInput("keyevent 4")}
+            >
+              <ArrowLeft size={15} />
+              {!iconOnlyRail && <span>Back</span>}
+            </button>
+            <button
+              type="button"
+              className="disp-rail-btn"
+              title="Home"
+              onClick={() => sendInput("keyevent 3")}
+            >
+              <Circle size={13.5} />
+              {!iconOnlyRail && <span>Home</span>}
+            </button>
+            <button
+              type="button"
+              className="disp-rail-btn"
+              title="Overview"
+              onClick={() => sendInput("keyevent 187")}
+            >
+              <Square size={13.5} />
+              {!iconOnlyRail && <span>Apps</span>}
+            </button>
+          </div>
+
+          {!compact && (
+            <div className="disp-rail-group disp-rail-bottom">
+              {detached && (
+                <button
+                  type="button"
+                  className={`disp-rail-btn ${paused ? "active" : ""}`}
+                  title={paused ? "Resume live stream" : "Pause live stream"}
+                  onClick={() => setPaused((p) => !p)}
+                >
+                  {paused ? <Play size={14} /> : <Pause size={14} />}
+                </button>
+              )}
+              <button
+                type="button"
+                className={`disp-rail-btn ${inputOpen ? "active" : ""}`}
+                title="Type text or open Deep Link"
+                onClick={() => setInputOpen((v) => !v)}
+              >
+                <Keyboard size={15} />
+                {!iconOnlyRail && <span>Input</span>}
+              </button>
+            </div>
+          )}
+        </aside>
+      </div>
+
+      {/* ── Toggleable Quick Text & Deep Link Command Strip ── */}
+      {!compact && inputOpen && (
+        <div className="disp-input-bar">
+          <div className="disp-mode-pills">
+            <button
+              type="button"
+              className={`disp-mode-btn ${inputMode === "text" ? "active" : ""}`}
+              onClick={() => setInputMode("text")}
+            >
+              <Keyboard size={12} />
+              Text
+            </button>
+            <button
+              type="button"
+              className={`disp-mode-btn ${inputMode === "url" ? "active" : ""}`}
+              onClick={() => setInputMode("url")}
+            >
+              <Link2 size={12} />
+              Deep Link / URL
+            </button>
+          </div>
+          <input
+            className="disp-cmd-input"
+            value={inputVal}
+            onChange={(e) => setInputVal(e.target.value)}
+            placeholder={
+              inputMode === "text"
+                ? "Type ASCII text to inject into the focused Android input…"
+                : "https://example.com or myapp://screen/detail"
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Enter") submitQuickInput();
+            }}
+          />
+          <button
+            type="button"
+            className="btn-primary btn-sm"
+            disabled={!inputVal.trim() || sending}
+            onClick={submitQuickInput}
+          >
+            <Send size={12} />
+            {inputMode === "text" ? "Send text" : "Open URL"}
+          </button>
+        </div>
+      )}
+    </div>
+  );
+}
+
+export function Metrics({ id }: { id: string }) {
+  const series = useRef<number[]>([]);
+  const [data, error] = usePoll(
+    async () => {
+      const d = await studio("stats", id);
+      series.current = [...series.current.slice(-31), d.cpu ?? 0];
+      return d;
+    },
+    3500,
+    [id],
+  );
+  const ramPct =
+    data?.total > 0 ? Math.min(100, Math.round((data.ram / data.total) * 100)) : 0;
+  return (
+    <div className="metrics">
+      {error ||
+        (!data ? (
+          <span>Sampling telemetry…</span>
+        ) : (
+          <>
+            <span>CPU {data.cpu ?? "–"}%</span>
+            <svg viewBox="0 0 96 24">
+              <polyline
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="1.8"
+                points={series.current
+                  .map((n, i) => [i * 3, 22 - Math.min(100, n) * 0.2].join(","))
+                  .join(" ")}
+              />
+            </svg>
+            <span>
+              RAM {data.ram} / {data.total} MB
+            </span>
+            <div className="progress-track">
+              <div className="progress-fill" style={{ width: `${ramPct}%` }} />
+            </div>
+          </>
+        ))}
+    </div>
+  );
+}
+
+export function Tools({ id }: { id: string }) {
+  const [mode, select] = useState("Shell"),
+    [query, set] = useState(""),
+    [output, show] = useState(""),
+    [runningCmd, setRunningCmd] = useState(false),
+    [version, refresh] = useState(0);
+  const [log, err] = usePoll(
+    () =>
+      mode === "Logcat"
+        ? studio<string>("log", id)
+        : mode === "Apps"
+          ? studio<string>("apps", id)
+          : Promise.resolve(""),
+    mode === "Logcat" ? 2000 : 0,
+    [mode, id, version],
+  );
+  const run = async (fn: Promise<unknown>) => {
+    setRunningCmd(true);
+    try {
+      show(String((await fn) || "OK"));
+      refresh((n) => n + 1);
+    } catch (e) {
+      show(String(e));
+    } finally {
+      setRunningCmd(false);
+    }
+  };
+  const shell = (cmd: string) => run(invoke("adb_shell", { id, cmd }));
+  const lines = (log || "")
+    .split("\n")
+    .filter((x) => x.toLowerCase().includes(query.toLowerCase()));
+  return (
+    <section className="desk">
+      <div className="desk-section">
+        <div className="tools">
+          {["Shell", "Logcat", "Apps", "Clipboard", "Recording"].map((n) => (
+            <button
+              className={mode === n ? "active" : ""}
+              key={n}
+              onClick={() => {
+                select(n);
+                set("");
+                show("");
+              }}
+            >
+              {n}
+            </button>
+          ))}
+        </div>
+        {mode !== "Recording" && (
+          <input
+            value={query}
+            onChange={(e) => set(e.target.value)}
+            placeholder={
+              mode === "Shell"
+                ? "adb shell …"
+                : mode === "Clipboard"
+                  ? "Text"
+                  : "Filter"
+            }
+            onKeyDown={(e) => {
+              if (e.key === "Enter" && mode === "Shell" && query.trim())
+                shell(query);
+            }}
+          />
+        )}
+        <div className="tools">
+          {mode === "Shell" && (
+            <button
+              className="btn-primary"
+              disabled={!query || runningCmd}
+              onClick={() => shell(query)}
+            >
+              <Play /> {"Run"}
+            </button>
+          )}
+          {mode === "Clipboard" &&
+            ["get", "set"].map((direction) => (
+              <button
+                key={direction}
+                disabled={runningCmd}
+                onClick={() =>
+                  run(invoke("clipboard_sync", { id, direction, text: query }))
+                }
+              >
+                {direction}
+              </button>
+            ))}
+          {mode === "Recording" && (
+            <>
+              <button
+                disabled={runningCmd}
+                onClick={() => run(invoke("start_screen_record", { id }))}
+              >
+                <Circle /> {"Record"}
+              </button>
+              <button
+                disabled={runningCmd}
+                onClick={() => run(invoke("stop_screen_record", { id }))}
+              >
+                <Square /> {"Stop and save"}
+              </button>
+            </>
+          )}
+          {mode === "Apps" && (
+            <button
+              className="btn-primary"
+              disabled={runningCmd}
+              onClick={async () => {
+                const apkPath = await open({
+                  filters: [{ name: "APK", extensions: ["apk"] }],
+                });
+                if (apkPath) run(invoke("install_apk", { id, apkPath }));
+              }}
+            >
+              {"Install APK"}
+            </button>
+          )}
+        </div>
+        {runningCmd && (
+          <div className="progress-track">
+            <div className="progress-fill indeterminate" />
+          </div>
+        )}
+        {mode === "Apps" &&
+          lines
+            .map((x) => x.replace(/^package:/, ""))
+            .filter((p) => /^[A-Za-z0-9_.]+$/.test(p))
+            .map((p) => (
+              <div className="list-row" key={p}>
+                <strong>{p}</strong>
+                <div className="tools">
+                  <button onClick={() => shell("dumpsys package " + p)}>
+                    Info
+                  </button>
+                  {["clear", "uninstall"].map((op) => (
+                    <button
+                      key={op}
+                      onClick={async () => {
+                        if (await confirm(op + " " + p + "?"))
+                          shell("pm " + op + " " + p);
+                      }}
+                    >
+                      {op}
+                    </button>
+                  ))}
+                </div>
+              </div>
+            ))}
+        <pre>{err || (mode === "Logcat" ? lines.join("\n") : output)}</pre>
+      </div>
+    </section>
+  );
+}
+
+export function Manage({
+  device: d,
+  pref,
+  refresh,
+}: {
+  device: Device;
+  pref: Preferences;
+  refresh: () => void;
+}) {
+  const [form, set] = useState({ ...pref, name: d.display_name });
+  const [hw, edit] = useState<Record<string, number | string>>({});
+  const [hwRev, bumpHw] = useState(0);
+  const [current, err] = usePoll(() => studio("resources", d.id), 0, [
+    d.id,
+    hwRev,
+  ]);
+  const [exporting, exportBusy] = useState(false);
+  const [exportPct, setExportPct] = useState<number>(0);
+  const [snapshot, name] = useState("baseline");
+  const [result, show] = useState("");
+  const [savingHw, setSavingHw] = useState(false);
+
+  useEffect(() => {
+    set({ ...pref, name: d.display_name });
+  }, [d.id, d.display_name, pref.group, pref.tags, pref.favorite, pref.automatic]);
+
+  const perform = async (p: Promise<unknown>, reloadHw = false) => {
+    try {
+      const data = await p;
+      const msg = typeof data === "string" ? data : "Saved";
+      show(msg);
+      notify(msg, "success");
+      if (reloadHw) {
+        edit({});
+        bumpHw((n) => n + 1);
+      }
+      refresh();
+    } catch (e) {
+      notify(e, "error");
+    }
+  };
+
+  const curRam = parseNumericIni(current?.["hw.ramSize"]);
+  const gpuOff = current?.["hw.gpu.enabled"] === "no";
+  const needsOptimize =
+    current && ((curRam > 0 && curRam < 2048) || gpuOff);
+
+  const setHwNumber = (key: string, raw: string) => {
+    edit((prev) => {
+      const next = { ...prev };
+      if (raw.trim() === "") {
+        delete next[key];
+      } else {
+        const n = Number(raw);
+        if (!Number.isNaN(n)) next[key] = n;
+      }
+      return next;
+    });
+  };
+
+  return (
+    <section className="desk">
+      <div className="desk-section">
+        <h3>{"General"}</h3>
+        <div className="tools">
+          {(["name", "group", "tags"] as const).map((k, i) => (
+            <label key={k}>
+              {["Name", "Group", "Tags"][i]}
+              <input
+                value={form[k] || ""}
+                onChange={(e) => set({ ...form, [k]: e.target.value })}
+              />
+            </label>
+          ))}
+          <button
+            title="Favorite"
+            className={form.favorite ? "active" : ""}
+            onClick={() => set({ ...form, favorite: !form.favorite })}
+          >
+            <Star />
+          </button>
+          <button
+            className="btn-primary"
+            onClick={() => perform(task("edit", d.id, form))}
+          >
+            {"Save"}
+          </button>
+        </div>
+        <label className="checkbox-label">
+          <input
+            type="checkbox"
+            checked={!!form.automatic}
+            onChange={(e) => set({ ...form, automatic: e.target.checked })}
+          />
+          <span>
+            {"Back up on stop and keep the latest three copies"}
+          </span>
+        </label>
+        {result && <pre>{result}</pre>}
+      </div>
+
+      <div className="desk-section">
+        <div
+          style={{
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            flexWrap: "wrap",
+            gap: 8,
+          }}
+        >
+          <h3>{"Hardware & Performance"}</h3>
+          <div className="preset-strip">
+            {[
+              { label: "Light 2GB", ram: 2048, cpu: 2, gpu: "auto" },
+              { label: "Balanced 4GB", ram: 4096, cpu: 4, gpu: "auto" },
+              { label: "Fast 6GB", ram: 6144, cpu: 6, gpu: "host" },
+            ].map((p) => (
+              <button
+                key={p.label}
+                className="btn-secondary btn-sm"
+                disabled={!!d.port}
+                onClick={() =>
+                  edit({
+                    ...hw,
+                    "hw.ramSize": p.ram,
+                    "hw.cpu.ncore": p.cpu,
+                    "hw.gpu.mode": p.gpu,
+                  })
+                }
+              >
+                {p.label}
+              </button>
+            ))}
+          </div>
+        </div>
+
+        {needsOptimize && (
+          <div className="health-banner">
+            <span className="health-banner-text">
+              <AlertTriangle />
+              <span>
+                Low performance config detected (
+                {curRam > 0 && curRam < 2048 ? `RAM ${curRam} MB` : ""}
+                {curRam > 0 && curRam < 2048 && gpuOff ? ", " : ""}
+                {gpuOff ? "GPU disabled" : ""}) — can cause slow boot or unresponsiveness.
+              </span>
+            </span>
+            <button
+              className="btn-warning btn-sm"
+              disabled={!!d.port || savingHw}
+              onClick={async () => {
+                setSavingHw(true);
+                await perform(task("optimize", d.id), true);
+                setSavingHw(false);
+              }}
+            >
+              <Zap /> Fix Recommended Settings
+            </button>
+          </div>
+        )}
+
+        {err && <div className="error-msg">{err}</div>}
+        <div className="hardware">
+          {Object.entries({
+            "hw.cpu.ncore": "CPU Cores",
+            "hw.ramSize": "RAM (MB)",
+            "disk.dataPartition.size": "Disk (GB)",
+            "hw.lcd.width": "Width",
+            "hw.lcd.height": "Height",
+            "hw.lcd.density": "DPI",
+            "hw.lcd.vsync": "Hz",
+          }).map(([k, title]) => {
+            const rawPlaceholder = current?.[k]
+              ? String(parseNumericIni(current[k]) || current[k])
+              : "Default";
+            return (
+              <label key={k}>
+                {title}
+                <input
+                  type="number"
+                  disabled={!!d.port}
+                  value={hw[k] ?? ""}
+                  placeholder={rawPlaceholder}
+                  onChange={(e) => setHwNumber(k, e.target.value)}
+                />
+              </label>
+            );
+          })}
+          <label>
+            GPU ({current?.["hw.gpu.enabled"] === "no" ? "off" : "on"})
+            <select
+              disabled={!!d.port}
+              value={
+                hw["hw.gpu.mode"] ??
+                (current?.["hw.gpu.enabled"] === "no"
+                  ? "off"
+                  : current?.["hw.gpu.mode"] || "auto")
+              }
+              onChange={(e) => edit({ ...hw, "hw.gpu.mode": e.target.value })}
+            >
+              {["auto", "host", "swiftshader_indirect", "swiftshader", "software", "off"].map(
+                (v) => (
+                  <option key={v} value={v}>
+                    {v}
+                  </option>
+                ),
+              )}
+            </select>
+          </label>
+        </div>
+
+        <div className="tools">
+          <button
+            className="btn-primary"
+            disabled={!!d.port || !Object.keys(hw).length || savingHw}
+            onClick={async () => {
+              setSavingHw(true);
+              await perform(task("resources", d.id, hw), true);
+              setSavingHw(false);
+            }}
+          >
+            {"Apply hardware"}
+          </button>
+          <button
+            disabled={!!d.port || exporting}
+            onClick={async () => {
+              const path = await open({ directory: true });
+              if (path) {
+                exportBusy(true);
+                setExportPct(0);
+                const timer = setInterval(() => {
+                  studio<{ percent: number }>("progress_detail")
+                    .then((p) => {
+                      if (p?.percent != null) setExportPct(p.percent);
+                    })
+                    .catch(() => {});
+                }, 400);
+                await perform(task("export", d.id, { path }));
+                clearInterval(timer);
+                exportBusy(false);
+              }
+            }}
+          >
+            {"Export backup"}
+          </button>
+          {!!d.port && (
+            <small>
+              {"Stop device before editing hardware or exporting"}
+            </small>
+          )}
+        </div>
+
+        {exporting && (
+          <div className="op-banner">
+            <div className="op-banner-row">
+              <span className="op-banner-stage">
+                <span className="spinner" /> Exporting backup archive…
+              </span>
+              <span className="op-banner-meta">{exportPct}%</span>
+            </div>
+            <div className="progress-track">
+              <div
+                className={`progress-fill ${exportPct > 0 ? "" : "indeterminate"}`}
+                style={exportPct > 0 ? { width: `${exportPct}%` } : undefined}
+              />
+            </div>
+            <div>
+              <button
+                className="btn-secondary btn-sm"
+                onClick={() => studio("cancel")}
+              >
+                {"Cancel export"}
+              </button>
+            </div>
+          </div>
+        )}
+      </div>
+
+      <div className="desk-section">
+        <h3>Snapshots</h3>
+        <div className="tools">
+          <input value={snapshot} onChange={(e) => name(e.target.value)} />
+          {["list", "save", "load", "delete"].map((action) => (
+            <button
+              key={action}
+              disabled={d.status !== "running"}
+              onClick={async () => {
+                if (
+                  action === "list" ||
+                  (await confirm(action + " " + snapshot + "?"))
+                )
+                  perform(task("snapshot", d.id, { name: snapshot, action }));
+              }}
+            >
+              {action}
+            </button>
+          ))}
+        </div>
+      </div>
+    </section>
+  );
+}
+
+export function Library({
+  refresh,
+  settings,
+}: {
+  refresh: () => void;
+  settings: () => void;
+}) {
+  const [version, bump] = useState(0),
+    [name, set] = useState(""),
+    [path, pick] = useState(""),
+    [progress, report] = useState(""),
+    [progressPct, setProgressPct] = useState<number | null>(null);
+  const [info, err] = usePoll(() => studio("info"), 0, [version]);
+  const [storage, e] = usePoll(() => studio<any[]>("storage"), 0, [version]);
+  const [backups] = usePoll(() => studio<string[]>("backups"), 0, [version]);
+  const [images, issue] = usePoll(() => studio<any[]>("images"), 0, [version]);
+  const [config] = usePoll(() => invoke<any>("get_config"), 0, [version]);
+  const [history] = usePoll(() => studio<string[]>("history"), 5000, []);
+
+  const run = async (p: Promise<unknown>, label = "Working…") => {
+    let unlisten: UnlistenFn | null = null;
+    if (
+      "__TAURI_INTERNALS__" in window &&
+      "transformCallback" in (window as any).__TAURI_INTERNALS__
+    ) {
+      unlisten = await listen<{ package: string; line: string }>(
+        "download-progress",
+        (ev) => {
+          const m = ev.payload.line.match(/(\d+)%/);
+          if (m) setProgressPct(parseInt(m[1], 10));
+          report(ev.payload.line);
+        },
+      );
+    }
+    const timer = setInterval(() => {
+      studio<{ bytes: number; total: number; percent: number }>("progress_detail")
+        .then((d) => {
+          if (d?.bytes > 0) {
+            report(`${gb(d.bytes)}${d.total > 0 ? ` / ${gb(d.total)}` : ""}`);
+            if (d.total > 0) setProgressPct(d.percent);
+          }
+        })
+        .catch(() => {});
+    }, 500);
+    report(label);
+    setProgressPct(null);
+    try {
+      await p;
+      refresh();
+      bump((n) => n + 1);
+      notify("Completed", "success");
+    } catch (errMsg) {
+      notify(errMsg, "error");
+    } finally {
+      unlisten?.();
+      clearInterval(timer);
+      report("");
+      setProgressPct(null);
+    }
+  };
+
+  const install = async (pkg: string) => {
+    if (
+      await confirm(
+        "Install or update and accept the Android SDK license terms?" +
+          "\n" +
+          pkg,
+      )
+    )
+      await run(
+        invoke("install_system_image_cmd", { package: pkg }),
+        `Installing ${pkg}…`,
+      );
+  };
+
+  type McpClient =
+    | "claude-code"
+    | "codex"
+    | "opencode"
+    | "cursor"
+    | "vscode"
+    | "antigravity"
+    | "claude-desktop";
+
+  const [showToken, setShowToken] = useState(false);
+  const [mcpTab, setMcpTab] = useState<McpClient>("claude-code");
+
+  const apiPort = config?.api_server_port || 8080;
+  const apiToken = config?.api_token || "";
+  const mcpUrl = `http://127.0.0.1:${apiPort}/mcp`;
+  const exePath =
+    info?.exePath || "C:\\Users\\You\\AppData\\Local\\Programs\\Soalth\\soalth.exe";
+  const displayToken = showToken
+    ? apiToken || "<your-token>"
+    : apiToken
+      ? `${apiToken.slice(0, 6)}••••••••${apiToken.slice(-4)}`
+      : "<your-token>";
+
+  const mcpClients: { id: McpClient; label: string; target: string }[] = [
+    { id: "claude-code", label: "Claude Code", target: "Terminal CLI" },
+    { id: "codex", label: "Codex", target: "~/.codex/config.toml" },
+    { id: "opencode", label: "OpenCode", target: "opencode.json" },
+    { id: "cursor", label: "Cursor", target: ".cursor/mcp.json" },
+    { id: "vscode", label: "VS Code", target: ".vscode/mcp.json" },
+    { id: "antigravity", label: "Antigravity", target: "mcp_config.json" },
+    {
+      id: "claude-desktop",
+      label: "Claude Desktop",
+      target: "claude_desktop_config.json",
+    },
+  ];
+
+  const activeMcpClient =
+    mcpClients.find((c) => c.id === mcpTab) || mcpClients[0];
+
+  const buildMcpSnippet = (realToken: string) => {
+    switch (mcpTab) {
+      case "claude-code":
+        return `claude mcp add --transport http soalth ${mcpUrl} --header "Authorization: Bearer ${realToken}"`;
+      case "codex":
+        return `[mcp_servers.soalth]\nurl = "${mcpUrl}"\nhttp_headers = { Authorization = "Bearer ${realToken}" }`;
+      case "opencode":
+        return JSON.stringify(
+          {
+            $schema: "https://opencode.ai/config.json",
+            mcp: {
+              soalth: {
+                type: "remote",
+                url: mcpUrl,
+                enabled: true,
+                headers: {
+                  Authorization: `Bearer ${realToken}`,
+                },
+              },
+            },
+          },
+          null,
+          2,
+        );
+      case "vscode":
+        return JSON.stringify(
+          {
+            servers: {
+              soalth: {
+                type: "http",
+                url: mcpUrl,
+                headers: {
+                  Authorization: `Bearer ${realToken}`,
+                },
+              },
+            },
+          },
+          null,
+          2,
+        );
+      case "antigravity":
+        return JSON.stringify(
+          {
+            mcpServers: {
+              soalth: {
+                serverUrl: mcpUrl,
+                headers: {
+                  Authorization: `Bearer ${realToken}`,
+                },
+              },
+            },
+          },
+          null,
+          2,
+        );
+      case "claude-desktop":
+        return JSON.stringify(
+          {
+            mcpServers: {
+              soalth: {
+                command: exePath,
+                args: ["--mcp-stdio"],
+              },
+            },
+          },
+          null,
+          2,
+        );
+      case "cursor":
+      default:
+        return JSON.stringify(
+          {
+            mcpServers: {
+              soalth: {
+                url: mcpUrl,
+                headers: {
+                  Authorization: `Bearer ${realToken}`,
+                },
+              },
+            },
+          },
+          null,
+          2,
+        );
+    }
+  };
+
+  const sdkCount = info
+    ? [info.sdk, info.adb, info.emulator].filter(Boolean).length
+    : 0;
+  const sdkAllReady = sdkCount === 3;
+
+  const parsePkg = (pkg: string) => {
+    const parts = pkg.split(";");
+    const api = parts[1]?.replace("android-", "API ") || "";
+    const tag = parts[2]?.replace(/_/g, " ") || "";
+    const abi = parts[3] || "";
+    return { api, tag, abi };
+  };
+
+  return (
+    <section className="ws-root">
+      {info && !sdkAllReady && (
+        <aside className="ws-setup-banner">
+          <div className="ws-setup-head">
+            <AlertTriangle size={16} />
+            <div>
+              <strong>Android SDK setup required</strong>
+              <span>Complete these steps to provision and launch virtual devices.</span>
+            </div>
+          </div>
+          <div className="ws-setup-steps">
+            <div className={`ws-step ${info.sdk ? "done" : ""}`}>
+              <span className="ws-step-num">01</span>
+              <span>Select an SDK folder with command-line tools in Settings.</span>
+            </div>
+            <div className={`ws-step ${info.adb && info.emulator ? "done" : ""}`}>
+              <span className="ws-step-num">02</span>
+              <span>Install platform-tools and emulator below.</span>
+            </div>
+            <div className="ws-step">
+              <span className="ws-step-num">03</span>
+              <span>Click New device to fetch an Android image at full speed.</span>
+            </div>
+          </div>
+        </aside>
+      )}
+
+      {progress && (
+        <div className="op-banner ws-op-banner">
+          <div className="op-banner-row">
+            <span className="op-banner-stage">
+              <span className="spinner" /> {progress}
+            </span>
+            <span className="op-banner-meta">
+              {progressPct !== null ? `${progressPct}%` : ""}
+            </span>
+          </div>
+          <div className="progress-track lg">
+            <div
+              className={`progress-fill ${progressPct === null ? "indeterminate" : ""}`}
+              style={
+                progressPct !== null ? { width: `${progressPct}%` } : undefined
+              }
+            />
+          </div>
+          <div>
+            <button
+              className="btn-secondary btn-sm"
+              onClick={() => studio("cancel")}
+            >
+              {"Cancel"}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {err || issue || e ? (
+        <div className="error-msg">{err || issue || e}</div>
+      ) : null}
+
+      {info && (
+        <>
+          {/* ── Top 4-Tile Hardware & Runtime Strip ── */}
+          <div className="ws-kpi-grid">
+            <div className="ws-kpi-card">
+              <div className="ws-kpi-label">
+                <Cpu size={13} />
+                <span>Host ABI</span>
+              </div>
+              <div className="ws-kpi-value">{info.abi}</div>
+              <div className="ws-kpi-sub">Native virtualization target</div>
+            </div>
+
+            <div className="ws-kpi-card">
+              <div className="ws-kpi-label">
+                <HardDrive size={13} />
+                <span>Free Storage</span>
+              </div>
+              <div className="ws-kpi-value">{gb(info.free)}</div>
+              <div className="ws-kpi-sub">Available on device library volume</div>
+            </div>
+
+            <div className="ws-kpi-card">
+              <div className="ws-kpi-label">
+                <Package size={13} />
+                <span>SDK Engine</span>
+              </div>
+              <div className="ws-kpi-value">
+                {sdkAllReady ? "Ready" : `${sdkCount} / 3`}
+              </div>
+              <div className="ws-kpi-dots">
+                <span className={`ws-dot-chip ${info.sdk ? "ok" : "miss"}`}>
+                  {info.sdk ? <CheckCircle2 size={11} /> : <AlertTriangle size={11} />}
+                  CLI
+                </span>
+                <span className={`ws-dot-chip ${info.adb ? "ok" : "miss"}`}>
+                  {info.adb ? <CheckCircle2 size={11} /> : <AlertTriangle size={11} />}
+                  ADB
+                </span>
+                <span className={`ws-dot-chip ${info.emulator ? "ok" : "miss"}`}>
+                  {info.emulator ? <CheckCircle2 size={11} /> : <AlertTriangle size={11} />}
+                  EMU
+                </span>
+              </div>
+            </div>
+
+            <div className="ws-kpi-card">
+              <div className="ws-kpi-label">
+                <Server size={13} />
+                <span>API &amp; MCP Server</span>
+              </div>
+              <div className="ws-kpi-row">
+                <span className={`ws-api-state ${info.api ? "online" : ""}`}>
+                  <span className="ws-api-dot" />
+                  {info.api ? "Online" : "Offline"}
+                </span>
+                <button
+                  className={`btn-sm ${info.api ? "btn-secondary" : "btn-primary"}`}
+                  onClick={() =>
+                    run(
+                      invoke(info.api ? "stop_api_server" : "start_api_server", {
+                        port: config?.api_server_port,
+                      }),
+                    )
+                  }
+                >
+                  {info.api ? "Stop" : "Start"}
+                </button>
+              </div>
+              <div className="ws-kpi-sub">
+                127.0.0.1:{apiPort}/mcp
+              </div>
+            </div>
+          </div>
+
+          {/* ── Asymmetric 2-Column Studio Workbench ── */}
+          <div className="ws-grid">
+            {/* Left Primary Column: SDK Toolchain + System Images + Storage */}
+            <div className="ws-col">
+              <div className="ws-card">
+                <div className="ws-card-head">
+                  <div>
+                    <h3>SDK Toolchain &amp; System Images</h3>
+                    <p>Manage Android command-line binaries and cached OS images</p>
+                  </div>
+                  <button className="btn-secondary btn-sm" onClick={settings}>
+                    <SlidersHorizontal size={13} />
+                    {"Configure SDK"}
+                  </button>
+                </div>
+
+                <div className="ws-action-row">
+                  {["platform-tools", "emulator"].map((pkg, i) => (
+                    <button
+                      key={pkg}
+                      className="btn-secondary btn-sm"
+                      disabled={!info.sdk || !!progress}
+                      onClick={() => install(pkg)}
+                    >
+                      {info[i ? "emulator" : "adb"] ? (
+                        <RefreshCw size={13} />
+                      ) : (
+                        <Download size={13} />
+                      )}
+                      {info[i ? "emulator" : "adb"] ? "Update" : "Install"}{" "}
+                      {pkg}
+                    </button>
+                  ))}
+                  {info.repairTools && (
+                    <button
+                      className="btn-primary btn-sm"
+                      disabled={!!progress}
+                      onClick={() => run(studio("repair_tools"), "Repairing SDK…")}
+                    >
+                      <Wrench size={13} />
+                      {"Repair SDK layout"}
+                    </button>
+                  )}
+                  {!info.sdk && (
+                    <button
+                      className="btn-secondary btn-sm"
+                      disabled={!!progress}
+                      onClick={async () => {
+                        const source = await open({
+                          directory: true,
+                          title:
+                            "Unpacked command-line tools folder (contains bin and lib)",
+                        });
+                        if (!source) return;
+                        const dest = await open({
+                          directory: true,
+                          title: "Choose SDK root",
+                        });
+                        if (!dest) return;
+                        await run(
+                          studio("bootstrap", "", { source, dest }).then(() =>
+                            invoke("set_sdk_path", { path: dest }),
+                          ),
+                          "Installing CLI tools…",
+                        );
+                      }}
+                    >
+                      <FolderInput size={13} />
+                      {"Install command-line tools from folder"}
+                    </button>
+                  )}
+                </div>
+
+                <div className="ws-sub-label">Installed System Images</div>
+                {images && images.length > 0 ? (
+                  <div className="ws-table">
+                    {images.map((x) => {
+                      const meta = parsePkg(x.package);
+                      return (
+                        <div className="ws-row" key={x.package}>
+                          <div className="ws-row-main">
+                            <div className="ws-row-badges">
+                              {meta.api && (
+                                <span className="ws-badge-accent">{meta.api}</span>
+                              )}
+                              {meta.abi && (
+                                <span className="ws-badge">{meta.abi}</span>
+                              )}
+                              {meta.tag && (
+                                <span className="ws-badge">{meta.tag}</span>
+                              )}
+                            </div>
+                            <code className="ws-row-code">{x.package}</code>
+                          </div>
+                          <span className="ws-size-pill">{gb(x.size)}</span>
+                          <div className="ws-row-actions">
+                            <button
+                              className="btn-secondary btn-sm"
+                              onClick={() => install(x.package)}
+                            >
+                              {"Update"}
+                            </button>
+                            <button
+                              className="btn-ghost btn-sm ws-btn-danger"
+                              onClick={async () => {
+                                if (await confirm("Uninstall " + x.package + "?"))
+                                  run(
+                                    studio("uninstall", "", x.package),
+                                    `Uninstalling ${x.package}…`,
+                                  );
+                              }}
+                            >
+                              {"Uninstall"}
+                            </button>
+                          </div>
+                        </div>
+                      );
+                    })}
+                  </div>
+                ) : (
+                  <div className="ws-empty-inline">
+                    No system images cached yet. Create a device to download via the
+                    8-thread engine.
+                  </div>
+                )}
+              </div>
+
+              <div className="ws-card">
+                <div className="ws-card-head">
+                  <div>
+                    <h3>{"Storage & recovery"}</h3>
+                    <p>Import compressed backups, adopt Android Studio AVDs, or purge trash</p>
+                  </div>
+                </div>
+
+                <div className="ws-path-bar">
+                  <code title={info.library}>{info.library}</code>
+                  <button
+                    className="btn-ghost btn-sm"
+                    onClick={() =>
+                      navigator.clipboard
+                        .writeText(info.library || "")
+                        .then(() => notify("Library path copied", "success"))
+                        .catch(() => {})
+                    }
+                  >
+                    <Copy size={12} />
+                    Copy
+                  </button>
+                </div>
+
+                <div className="ws-action-row">
+                  <button
+                    className="btn-secondary btn-sm"
+                    onClick={async () => {
+                      const p = await open({
+                        filters: [{ name: "Backup", extensions: ["gz"] }],
+                      });
+                      if (p) pick(p);
+                    }}
+                  >
+                    <ArchiveRestore size={13} />
+                    {"Open backup"}
+                  </button>
+                  <button
+                    className="btn-secondary btn-sm"
+                    onClick={async () => {
+                      const p = await open({ directory: true });
+                      if (p) pick(p);
+                    }}
+                  >
+                    <FolderInput size={13} />
+                    Android Studio AVD
+                  </button>
+                  <button
+                    className="btn-secondary btn-sm ws-btn-danger"
+                    onClick={async () => {
+                      if (await confirm("Permanently empty device trash?"))
+                        run(studio("purge"), "Emptying trash…");
+                    }}
+                  >
+                    <Trash2 size={13} />
+                    {"Empty trash"}
+                  </button>
+                </div>
+
+                {path && (
+                  <div className="ws-import-box">
+                    <code>{path}</code>
+                    <div className="ws-action-row">
+                      <input
+                        className="ws-input"
+                        placeholder="New device name"
+                        value={name}
+                        onChange={(e) => set(e.target.value)}
+                      />
+                      <button
+                        className="btn-primary btn-sm"
+                        disabled={!name}
+                        onClick={() =>
+                          run(
+                            task("import", "", { name, path }),
+                            `Importing ${name}…`,
+                          )
+                        }
+                      >
+                        {"Import copy"}
+                      </button>
+                    </div>
+                  </div>
+                )}
+
+                {backups && backups.length > 0 && (
+                  <div className="ws-table">
+                    {backups.map((p) => (
+                      <div className="ws-row" key={p}>
+                        <div className="ws-row-main">
+                          <strong>{p.split(/[\\/]/).pop()}</strong>
+                        </div>
+                        <button
+                          className="btn-secondary btn-sm"
+                          onClick={() => {
+                            pick(p);
+                            set("");
+                          }}
+                        >
+                          {"Restore backup"}
+                        </button>
+                      </div>
+                    ))}
+                  </div>
+                )}
+
+                {storage && storage.length > 0 && (
+                  <div className="ws-table">
+                    {storage.map((x) => (
+                      <div key={x.path} className="ws-row">
+                        <div className="ws-row-main">
+                          <strong>{x.name}</strong>
+                          <span className="ws-row-meta">
+                            {x.managed
+                              ? "Managed AVD"
+                              : x.trash
+                                ? "In trash"
+                                : "External AVD"}
+                          </span>
+                        </div>
+                        <span className="ws-size-pill">{gb(x.size)}</span>
+                        <div className="ws-row-actions">
+                          {x.local && !x.managed && (
+                            <button
+                              className="btn-secondary btn-sm"
+                              onClick={() => run(task("recover", x.name))}
+                            >
+                              {"Register"}
+                            </button>
+                          )}
+                          {!x.managed && (
+                            <button
+                              className="btn-secondary btn-sm"
+                              onClick={() => {
+                                pick(x.path);
+                                set(x.name.replace(/\.avd$/, ""));
+                              }}
+                            >
+                              {x.trash ? "Recover" : "Import"}
+                            </button>
+                          )}
+                        </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+            </div>
+
+            {/* Right Column: MCP & API Server + Activity Console */}
+            <div className="ws-col">
+              <div className="ws-card">
+                <div className="ws-card-head">
+                  <div>
+                    <div className="ws-mcp-title-row">
+                      <h3>MCP &amp; API Server</h3>
+                      <span className="ws-badge-accent">
+                        {info.mcpTools ?? 23} tools · {info.mcpResources ?? 4} resources
+                      </span>
+                    </div>
+                    <p>
+                      Connect Claude Code, Codex, OpenCode, Cursor, VS Code, or
+                      Antigravity over Streamable HTTP or <code>--mcp-stdio</code>
+                    </p>
+                  </div>
+                  <Plug size={15} className="ws-head-icon" />
+                </div>
+
+                <div className="ws-path-bar">
+                  <code title={mcpUrl}>{mcpUrl}</code>
+                  <button
+                    className="btn-ghost btn-sm"
+                    onClick={() =>
+                      navigator.clipboard
+                        .writeText(mcpUrl)
+                        .then(() => notify("MCP endpoint copied", "success"))
+                        .catch(() => {})
+                    }
+                  >
+                    <Copy size={12} />
+                    Copy URL
+                  </button>
+                </div>
+
+                <div className="ws-token-box">
+                  <KeyRound size={12} className="ws-token-icon" />
+                  <code>
+                    {showToken
+                      ? apiToken || "Not generated"
+                      : apiToken
+                        ? "•".repeat(24)
+                        : "Not generated"}
+                  </code>
+                  <div className="ws-token-actions">
+                    <button
+                      className="btn-ghost btn-sm"
+                      title={showToken ? "Hide token" : "Reveal token"}
+                      onClick={() => setShowToken((v) => !v)}
+                    >
+                      {showToken ? <EyeOff size={13} /> : <Eye size={13} />}
+                    </button>
+                    <button
+                      className="btn-secondary btn-sm"
+                      onClick={() =>
+                        navigator.clipboard
+                          .writeText(apiToken)
+                          .then(() => notify("API token copied", "success"))
+                          .catch((errCopy) => notify(errCopy, "error"))
+                      }
+                    >
+                      <Copy size={12} />
+                      {"Copy token"}
+                    </button>
+                  </div>
+                </div>
+
+                <div className="ws-mcp-tabs" role="tablist" aria-label="MCP client config">
+                  {mcpClients.map((client) => (
+                    <button
+                      key={client.id}
+                      type="button"
+                      role="tab"
+                      aria-selected={mcpTab === client.id}
+                      className={`ws-mcp-tab ${mcpTab === client.id ? "active" : ""}`}
+                      onClick={() => setMcpTab(client.id)}
+                    >
+                      {client.label}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="ws-mcp-meta-row">
+                  <code className="ws-mcp-target">{activeMcpClient.target}</code>
+                  <button
+                    type="button"
+                    className="btn-secondary btn-sm"
+                    onClick={() =>
+                      navigator.clipboard
+                        .writeText(buildMcpSnippet(apiToken || "<your-token>"))
+                        .then(() =>
+                          notify(`${activeMcpClient.label} MCP config copied`, "success"),
+                        )
+                        .catch((errCopy) => notify(errCopy, "error"))
+                    }
+                  >
+                    <Copy size={12} />
+                    Copy config
+                  </button>
+                </div>
+
+                <pre className="ws-mcp-code">{buildMcpSnippet(displayToken)}</pre>
+              </div>
+
+              <div className="ws-card ws-activity-card">
+                <div className="ws-card-head">
+                  <div>
+                    <h3>{"Activity"}</h3>
+                    <p>Recent lifecycle, SDK, and provisioning events</p>
+                  </div>
+                  <Terminal size={15} className="ws-head-icon" />
+                </div>
+                <pre className="ws-console">
+                  {history?.length
+                    ? history.join("\n")
+                    : "No activity recorded yet."}
+                </pre>
+              </div>
+            </div>
+          </div>
+        </>
+      )}
+    </section>
+  );
+}
+
+export function Gallery({ id }: { id: string }) {
+  const [items, err] = usePoll(() => studio<any[]>("gallery", id), 0, [id]);
+  const [preview, show] = useState("");
+  return (
+    <section className="desk">
+      <div className="desk-section">
+        <h3>{"Captures"}</h3>
+        {err ? (
+          <div className="error-msg">{err}</div>
+        ) : !items?.length ? (
+          <small>
+            {"No screenshots or recordings yet."}
+          </small>
+        ) : (
+          items.map((x) => (
+            <div className="list-row" key={x.path}>
+              <strong>{x.file}</strong>
+              <span className="tag-pill">{(x.size / 1048576).toFixed(2)} MB</span>
+              {x.file.endsWith(".png") && (
+                <button
+                  className="btn-secondary btn-sm"
+                  onClick={() =>
+                    studio<string>("preview", "", x.file)
+                      .then(show)
+                      .catch((e) => notify(e, "error"))
+                  }
+                >
+                  {"Preview"}
+                </button>
+              )}
+            </div>
+          ))
+        )}
+        {preview && (
+          <div className="monitor">
+            <img alt="capture" src={"data:image/png;base64," + preview} />
+          </div>
+        )}
+      </div>
+    </section>
+  );
+}

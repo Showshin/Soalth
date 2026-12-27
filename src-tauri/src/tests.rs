@@ -1,0 +1,1492 @@
+use super::*;
+use crate::api_server::AppState;
+use std::fs;
+fn fixture() -> (tempfile::TempDir, Device) {
+    let tmp = tempfile::tempdir().unwrap();
+    let d = Device {
+        id: "alpha".into(),
+        display_name: "Alpha".into(),
+        avd_name: "soalth_alpha".into(),
+        profile: None,
+        fingerprint_profile: None,
+        api_level: 31,
+        status: "stopped".into(),
+        port: 0,
+        root_enabled: false,
+        adb_enabled: true,
+        writable_system: false,
+        created_at: "2026-12-14".into(),
+    };
+    let dir = tmp.path().join("alpha");
+    fs::create_dir(&dir).unwrap();
+    fs::write(
+        dir.join("config.ini"),
+        "image.sysdir.1=system-images/android-31/google_apis/arm64-v8a\nhw.ramSize=2048\n",
+    )
+    .unwrap();
+    (tmp, d)
+}
+fn state(dir: &std::path::Path) -> AppState {
+    AppState {
+        device_store: Arc::new(DeviceStore::new(dir.into()).unwrap()),
+        emulator_store: Default::default(),
+        config: Default::default(),
+        proxy_store: Arc::new(ProxyStore::new(dir.join("proxy.json")).unwrap()),
+        rec_store: Arc::new(RecordingStore::new()),
+        app_handle: Mutex::new(None),
+    }
+}
+#[test]
+fn corrupted_library_preserved() {
+    let (tmp, _) = fixture();
+    let f = tmp.path().join("devices.json");
+    fs::write(&f, "{").unwrap();
+    assert!(DeviceStore::new(tmp.path().into()).is_err());
+    assert_eq!(fs::read_to_string(&f).unwrap(), "{");
+    fs::write(&f, "{}").unwrap();
+    assert!(DeviceStore::new(tmp.path().into()).is_ok());
+}
+#[test]
+fn migration_once() {
+    let (tmp, d) = fixture();
+    let f = tmp.path().join("devices.json");
+    let raw = json!({"alpha":d}).to_string();
+    fs::write(&f, &raw).unwrap();
+    {
+        let s = state(tmp.path());
+        assert_eq!(s.device("alpha").unwrap().api_level, 31);
+        s.device_store.remove("alpha").unwrap();
+    }
+    assert!(state(tmp.path()).device_store.list().unwrap().is_empty());
+    assert_eq!(fs::read_to_string(f).unwrap(), raw)
+}
+#[test]
+fn library_lock() {
+    let (tmp, _) = fixture();
+    let _s = state(tmp.path());
+    assert!(DeviceStore::new(tmp.path().into()).is_err())
+}
+#[test]
+fn collisions() {
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    assert!(s.device_store.insert(&d).is_err());
+    for name in ["Alpha", "---", "???", ""] {
+        assert!(library::available(&s.device_store, name).is_err())
+    }
+}
+#[test]
+fn locked_device() {
+    use fs2::FileExt;
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    let lock_path = tmp.path().join("alpha/multiinstance.lock");
+    let lock_file = fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .truncate(false)
+        .open(&lock_path)
+        .unwrap();
+    lock_file.lock_exclusive().unwrap();
+    assert!(s.execute("delete", "alpha", Value::Null).is_err());
+    assert!(s.device("alpha").is_ok());
+    drop(lock_file);
+}
+#[test]
+fn stale_multiinstance_lock_cleaned_up() {
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    // Simulate Windows Android Emulator leaving an unlocked 0-byte multiinstance.lock behind after clean stop.
+    let lock_path = tmp.path().join("alpha/multiinstance.lock");
+    fs::write(&lock_path, "").unwrap();
+    assert!(lock_path.exists());
+    // Must NOT block idle check, hardware edits, or deletion — and should remove the stale lock file.
+    library::idle(&tmp.path().join("alpha")).unwrap();
+    assert!(!lock_path.exists());
+    fs::write(&lock_path, "").unwrap();
+    s.execute("resources", "alpha", json!({"hw.ramSize": 3072}))
+        .unwrap();
+    assert!(!lock_path.exists());
+}
+#[test]
+fn stale_lock_dir_with_dead_pid_cleaned_up() {
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    let lock_dir = tmp.path().join("alpha/hardware-qemu.ini.lock");
+    fs::create_dir(&lock_dir).unwrap();
+    fs::write(lock_dir.join("pid"), "99999999").unwrap();
+    library::idle(&tmp.path().join("alpha")).unwrap();
+    assert!(!lock_dir.exists());
+}
+#[test]
+fn stop_dead_unresponsive_device_resets_cleanly() {
+    let (tmp, mut d) = fixture();
+    d.port = 5592;
+    d.status = "unresponsive".into();
+    let s = state(tmp.path());
+    s.config.lock().unwrap().sdk_path = Some(tmp.path().to_string_lossy().into());
+    s.device_store.insert(&d).unwrap();
+    fs::write(tmp.path().join("alpha/multiinstance.lock"), "").unwrap();
+    // Port 5592 is free & no process running: stop must succeed and reset to stopped/port 0
+    // instead of looping on "Cannot verify device ownership".
+    s.execute("stop", "alpha", Value::Null).unwrap();
+    let updated = s.device("alpha").unwrap();
+    assert_eq!(updated.status, "stopped");
+    assert_eq!(updated.port, 0);
+    assert!(!tmp.path().join("alpha/multiinstance.lock").exists());
+}
+#[test]
+fn running_guard() {
+    let (tmp, mut d) = fixture();
+    d.port = 5554;
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    for op in [
+        "clone",
+        "delete",
+        "start",
+        "resources",
+        "export",
+        "optimize",
+    ] {
+        assert!(s.execute(op, "alpha", json!({"name":"other"})).is_err())
+    }
+}
+#[test]
+fn ports_reused() {
+    let (_tmp, mut d) = fixture();
+    let a = emulator::choose_with(&[], |p| p > 5554).unwrap();
+    d.port = a;
+    assert_ne!(a, emulator::choose_with(&[d], |p| p > 5554).unwrap());
+    assert_eq!(a, emulator::choose_with(&[], |p| p > 5554).unwrap())
+}
+#[test]
+fn settings_atomic() {
+    let (tmp, _) = fixture();
+    let path = tmp.path().join("cfg");
+    let a = config::load(&path).unwrap();
+    assert_eq!(a.api_token.len(), 64);
+    assert_eq!(a.api_token, config::load(&path).unwrap().api_token);
+    fs::write(&path, "bad").unwrap();
+    assert!(config::load(&path).is_err());
+    assert_eq!(fs::read_to_string(path).unwrap(), "bad")
+}
+#[test]
+fn hardware_validation_gpu_and_optimize() {
+    let (tmp, mut d) = fixture();
+    d.api_level = 34;
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    // Start with slow defaults: 1536M RAM + GPU disabled
+    fs::write(
+        tmp.path().join("alpha/config.ini"),
+        "image.sysdir.1=system-images/android-34/google_apis/x86_64\nhw.ramSize=1536M\nhw.gpu.enabled=no\nhw.lcd.width=1440\n",
+    )
+    .unwrap();
+    assert!(s
+        .execute("resources", "alpha", json!({"hw.cpu.ncore":0}))
+        .is_err());
+    s.execute(
+        "resources",
+        "alpha",
+        json!({"hw.ramSize":4096,"hw.gpu.mode":"auto"}),
+    )
+    .unwrap();
+    let ini = fs::read_to_string(tmp.path().join("alpha/config.ini")).unwrap();
+    assert!(ini.contains("hw.ramSize=4096M"));
+    assert!(ini.contains("hw.gpu.enabled=yes"));
+    assert!(ini.contains("hw.gpu.mode=auto"));
+
+    s.execute("resources", "alpha", json!({"hw.gpu.mode":"off"}))
+        .unwrap();
+    let ini = fs::read_to_string(tmp.path().join("alpha/config.ini")).unwrap();
+    assert!(ini.contains("hw.gpu.enabled=no"));
+
+    // Optimize should restore GPU enabled + auto + 4096M RAM, disable VirtualScene/audio/sdCard,
+    // and reclaim bloated QuickBoot default_boot RAM snapshot.
+    let stale_snap = tmp.path().join("alpha/snapshots/default_boot");
+    fs::create_dir_all(&stale_snap).unwrap();
+    fs::write(stale_snap.join("ram.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
+    let opt_msg = s.execute("optimize", "alpha", Value::Null).unwrap();
+    let ini = fs::read_to_string(tmp.path().join("alpha/config.ini")).unwrap();
+    assert!(ini.contains("hw.gpu.enabled=yes"));
+    assert!(ini.contains("hw.gpu.mode=auto"));
+    assert!(ini.contains("hw.camera.back=none"));
+    assert!(ini.contains("hw.audioInput=no"));
+    assert!(ini.contains("hw.sdCard=no"));
+    assert!(ini.contains("fastboot.forceFastBoot=yes"));
+    assert!(ini.contains("fastboot.forceColdBoot=no"));
+    assert!(!stale_snap.exists());
+    assert!(opt_msg.as_str().unwrap().contains("freed 2.0 MB disk"));
+}
+#[test]
+fn cancel_copy() {
+    assert!(library::check(u64::MAX).is_err())
+}
+#[test]
+fn profiles() {
+    let profiles = fingerprint::list_profiles(&PathBuf::from("../profiles"));
+    assert_eq!(profiles.len(), 66);
+    assert!(profiles.iter().all(|p| fingerprint::api_level(p).is_some()))
+}
+#[test]
+fn package_selection() {
+    assert!(service::package(
+        "system-images;android-31;google_apis;arm64-v8a"
+    ));
+    assert!(!service::package("invalid"))
+}
+#[test]
+fn preferences_saved() {
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    s.execute("edit", "alpha", json!({"name":"Test","favorite":true}))
+        .unwrap();
+    drop(s);
+    let s = state(tmp.path());
+    assert_eq!(s.device("alpha").unwrap().display_name, "Test");
+    assert_eq!(
+        s.device_store.preferences("alpha", None).unwrap()["favorite"],
+        true
+    )
+}
+#[test]
+#[ignore = "Requires local ARM64 API 31 image, isolated AVD directory, and virtualization"]
+fn real_boot() -> Res<()> {
+    let temp = tempfile::tempdir().map_err(error)?;
+    std::env::set_var("ANDROID_AVD_HOME", temp.path().join("registrations"));
+    fs::create_dir_all(library::root()?).map_err(error)?;
+    let s = state(temp.path());
+    s.config.lock().unwrap().sdk_path = Some(
+        sdk::detect_sdk()
+            .ok_or("SDK missing")?
+            .to_string_lossy()
+            .into(),
+    );
+    s.execute(
+        "create",
+        "",
+        json!({"name":"Smoke","api_level":31,"abi":"arm64-v8a","tag":"google_apis"}),
+    )?;
+    s.execute("clone", "smoke", json!({"name":"Copy"}))?;
+    let archive = s.execute("export", "copy", json!({"path":temp.path()}))?;
+    s.execute("import", "", json!({"path":archive,"name":"Restore"}))?;
+    s.execute("delete", "copy", Value::Null)?;
+    s.execute("start", "restore", json!({"headless":true}))?;
+    let result = (|| -> Res<()> {
+        let mut misses = Default::default();
+        for _ in 0..80 {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            s.refresh(&mut misses)?;
+            let d = s.device("restore")?;
+            println!("{}", d.status);
+            if d.status == "failed" {
+                return Err("Spawn failed".into());
+            }
+            if d.status == "running" {
+                let bytes = emulator::adb(
+                    &s.sdk()?,
+                    &[
+                        "-s",
+                        &format!("emulator-{}", d.port),
+                        "exec-out",
+                        "screencap",
+                        "-p",
+                    ],
+                    10,
+                )?;
+                if !bytes.starts_with(b"\x89PNG") {
+                    return Err("No frame".into());
+                }
+                let serial = format!("emulator-{}", d.port);
+                extras::start_recording(&s.sdk()?, &serial, "restore", &s.rec_store)?;
+                std::thread::sleep(std::time::Duration::from_secs(3));
+                println!("Stopping recording");
+                let mp4 = extras::stop_recording(
+                    &s.sdk()?,
+                    &serial,
+                    "restore",
+                    &s.rec_store,
+                    temp.path(),
+                )?;
+                assert!(mp4.metadata().map_err(error)?.len() > 100);
+                for action in ["save", "list", "load", "delete"] {
+                    println!("Snapshot {action}");
+                    let data = s.execute(
+                        "snapshot",
+                        "restore",
+                        json!({"action":action,"name":"baseline"}),
+                    )?;
+                    println!("{action}: {data}");
+                    if action == "list" && !data.to_string().contains("baseline") {
+                        return Err("Snapshot missing".into());
+                    }
+                }
+                return Ok(());
+            }
+        }
+        Err("Boot timeout".into())
+    })();
+    if result.is_err() {
+        s.rec_store.children.lock().unwrap().clear();
+    }
+    let stop = s.execute("stop", "restore", Value::Null);
+    result?;
+    stop?;
+    Ok(())
+}
+#[test]
+fn backup_contents_and_recovery() {
+    let _guard = cancel_test_lock().blocking_read();
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    let ticket = library::CANCEL.load(std::sync::atomic::Ordering::Relaxed);
+    library::auto_backup(&s.device_store, &d, ticket).unwrap();
+    let files = library::files(&tmp.path().join(".backups"), true).unwrap();
+    let mut archive = tar::Archive::new(flate2::read::GzDecoder::new(
+        fs::File::open(&files[0]).unwrap(),
+    ));
+    let targets: Vec<_> = archive
+        .entries()
+        .unwrap()
+        .map(|e| e.unwrap().path().unwrap().into_owned())
+        .collect();
+    assert!(targets.contains(&PathBuf::from("manifest.json")));
+    assert!(targets.contains(&PathBuf::from("avd/config.ini")));
+}
+#[test]
+fn no_ports_left() {
+    assert!(emulator::choose_with(&[], |_| false).is_err())
+}
+#[test]
+fn invalid_archive_rollback() {
+    let (tmp, _) = fixture();
+    let s = state(tmp.path());
+    let path = tmp.path().join("invalid.tar.gz");
+    fs::write(&path, "broken").unwrap();
+    assert!(s
+        .execute("import", "", json!({"path":path,"name":"invalid"}))
+        .is_err());
+    assert!(!tmp.path().join("invalid").exists());
+    assert!(s.device_store.list().unwrap().is_empty())
+}
+#[test]
+fn proxy_roundtrip() {
+    let tmp = tempfile::tempdir().unwrap();
+    let f = tmp.path().join("proxy.json");
+    ProxyStore::new(f.clone())
+        .unwrap()
+        .save(
+            "a",
+            Some(ProxyConfig {
+                host: "localhost".into(),
+                port: 8000,
+                enabled: true,
+            }),
+        )
+        .unwrap();
+    let store = ProxyStore::new(f.clone()).unwrap();
+    assert_eq!(store.get("a").unwrap().port, 8000);
+    store.save("a", None).unwrap();
+    assert!(ProxyStore::new(f).unwrap().get("a").is_none())
+}
+fn api_test_lock() -> &'static tokio::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::Mutex::new(()))
+}
+
+fn cancel_test_lock() -> &'static tokio::sync::RwLock<()> {
+    static LOCK: std::sync::OnceLock<tokio::sync::RwLock<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| tokio::sync::RwLock::new(()))
+}
+
+#[actix_web::test]
+async fn rest_contract() {
+    use actix_web::{test, web, App};
+    let _guard = api_test_lock().lock().await;
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    *api_server::API_TOKEN.lock().unwrap() = Some("test-only".into());
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(s))
+            .configure(api_server::configure_routes),
+    )
+    .await;
+    let get = || test::TestRequest::get().uri("/api/devices");
+    assert!(!test::call_service(&app, get().to_request())
+        .await
+        .status()
+        .is_success());
+    let auth = |r: test::TestRequest| r.insert_header(("x-api-token", "test-only")).to_request();
+    let data: Value = test::call_and_read_body_json(&app, auth(get())).await;
+    assert_eq!(data[0]["id"], "alpha");
+    let create = test::TestRequest::post()
+        .uri("/api/devices")
+        .set_json(json!({"name":"Alpha"}));
+    assert_eq!(test::call_service(&app, auth(create)).await.status(), 400);
+    let missing = test::TestRequest::delete().uri("/api/devices/missing");
+    assert_eq!(test::call_service(&app, auth(missing)).await.status(), 404);
+    let spec: Value = test::call_and_read_body_json(
+        &app,
+        auth(test::TestRequest::get().uri("/api/openapi.json")),
+    )
+    .await;
+    assert_eq!(spec["info"]["version"], env!("CARGO_PKG_VERSION"));
+    *api_server::API_TOKEN.lock().unwrap() = None;
+}
+
+#[cfg(unix)]
+#[test]
+fn mock_adb_reconnect_and_boot() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, device) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&device).unwrap();
+    let tools = tmp.path().join("platform-tools");
+    fs::create_dir(&tools).unwrap();
+    let adb = tools.join("adb");
+    fs::write(
+        &adb,
+        r#"#!/bin/sh
+case "$*" in
+ devices) echo 'emulator-5578 device';;
+ *"emu avd name") echo soalth_alpha;;
+ *"getprop sys.boot_completed") if test -f "$0.ready"; then echo 1; else echo 0; fi;;
+ *) exit 2;;
+esac
+"#,
+    )
+    .unwrap();
+    fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
+    s.config.lock().unwrap().sdk_path = Some(tmp.path().to_string_lossy().into());
+    let mut misses = Default::default();
+    s.refresh(&mut misses).unwrap();
+    assert_eq!(s.device("alpha").unwrap().status, "booting");
+    assert_eq!(s.device("alpha").unwrap().port, 5578);
+    fs::write(adb.with_extension("ready"), "").unwrap();
+    s.refresh(&mut misses).unwrap();
+    assert_eq!(s.device("alpha").unwrap().status, "running");
+    fs::write(&adb, "#!/bin/sh\nexit 1\n").unwrap();
+    assert!(s.refresh(&mut misses).is_err());
+    assert_eq!(s.device("alpha").unwrap().port, 5578);
+}
+
+#[test]
+fn incomplete_mp4_is_never_reported_as_saved() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("partial.mp4");
+    fs::write(&file, b"\0\0\0\x0cmdatDATA").unwrap();
+    assert!(!extras::complete_mp4(&file).unwrap());
+    fs::write(&file, b"\0\0\0\x0cmdatDATA\0\0\0\x0cmoovMETA").unwrap();
+    assert!(extras::complete_mp4(&file).unwrap());
+    fs::write(&file, b"\0\0\0\x0cmdatDATA\0\0\0\x0cmoovME").unwrap();
+    assert!(!extras::complete_mp4(&file).unwrap())
+}
+
+#[test]
+fn parse_google_sys_img_xml_extracts_archive_metadata() {
+    let sample = r#"<?xml version="1.0" encoding="utf-8"?>
+<sys-img:sdk-sys-img xmlns:sys-img="http://schemas.android.com/sdk/android/repo/sys-img2/03" xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance">
+  <remotePackage path="system-images;android-35;google_apis;x86_64">
+    <type-details xsi:type="sys-img:sysImgDetailsType">
+      <api-level>35</api-level>
+      <tag><id>google_apis</id><display>Google APIs</display></tag>
+      <abi>x86_64</abi>
+    </type-details>
+    <revision><major>9</major></revision>
+    <display-name>Google APIs Intel x86_64 Atom System Image</display-name>
+    <uses-license ref="android-sdk-license" />
+    <channelRef ref="channel-0" />
+    <archives>
+      <archive>
+        <complete>
+          <size>1738815903</size>
+          <checksum type="sha1">0103e6dab21290c4b9d16550a3ce99476f884eef</checksum>
+          <url>x86_64-35_r09.zip</url>
+        </complete>
+      </archive>
+    </archives>
+  </remotePackage>
+</sys-img:sdk-sys-img>"#;
+    let parsed = downloader::parse_sys_img_xml(
+        sample,
+        "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml",
+    );
+    assert_eq!(parsed.len(), 1);
+    let p = &parsed[0];
+    assert_eq!(p.api_level, 35);
+    assert_eq!(p.tag, "google_apis");
+    assert_eq!(p.abi, "x86_64");
+    assert_eq!(p.revision, (9, 0, 0));
+    assert_eq!(p.size, 1738815903);
+    assert_eq!(
+        p.sha1.as_deref(),
+        Some("0103e6dab21290c4b9d16550a3ce99476f884eef")
+    );
+    assert_eq!(
+        p.archive_url,
+        "https://dl.google.com/android/repository/sys-img/google_apis/x86_64-35_r09.zip"
+    );
+}
+
+#[test]
+fn extract_system_image_zip_strips_top_dir() {
+    use std::io::Write;
+    let tmp = tempfile::tempdir().unwrap();
+    let zip_path = tmp.path().join("img.zip");
+    {
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zw = zip::ZipWriter::new(file);
+        let opts = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        zw.start_file("x86_64/source.properties", opts).unwrap();
+        zw.write_all(b"SystemImage.TagDisplay=Google APIs\n")
+            .unwrap();
+        zw.start_file("x86_64/data/local.prop", opts).unwrap();
+        zw.write_all(b"ro.test=1\n").unwrap();
+        zw.finish().unwrap();
+    }
+    let _guard = cancel_test_lock().blocking_read();
+    let out = tmp.path().join("extracted");
+    let ticket = library::CANCEL.load(std::sync::atomic::Ordering::Relaxed);
+    downloader::extract_system_image_zip(&zip_path, &out, ticket, |_, _| {}).unwrap();
+    assert!(out.join("source.properties").is_file());
+    assert_eq!(
+        fs::read_to_string(out.join("data/local.prop")).unwrap(),
+        "ro.test=1\n"
+    );
+}
+
+#[tokio::test]
+async fn parallel_range_downloader_reassembles_8_chunks_identically() {
+    use actix_web::{web, App, HttpRequest, HttpResponse, HttpServer};
+    // 5 MB deterministic payload (> 4 MB threshold so 8 parallel Range threads activate)
+    let payload: Vec<u8> = (0..(5 * 1024 * 1024))
+        .map(|i| ((i * 31 + 17) & 0xFF) as u8)
+        .collect();
+    let data = std::sync::Arc::new(payload.clone());
+    let data_head = data.clone();
+    let data_get = data.clone();
+
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let server = HttpServer::new(move || {
+        let dh = data_head.clone();
+        let dg = data_get.clone();
+        App::new()
+            .route(
+                "/image.zip",
+                web::method(actix_web::http::Method::HEAD).to(move || {
+                    let len = dh.len();
+                    async move {
+                        HttpResponse::Ok()
+                            .insert_header(("Accept-Ranges", "bytes"))
+                            .insert_header(("Content-Length", len.to_string()))
+                            .finish()
+                    }
+                }),
+            )
+            .route(
+                "/image.zip",
+                web::get().to(move |req: HttpRequest| {
+                    let bytes = dg.clone();
+                    async move {
+                        if let Some(hdr) = req.headers().get("range").and_then(|v| v.to_str().ok())
+                        {
+                            if let Some(spec) = hdr.strip_prefix("bytes=") {
+                                if let Some((s, e)) = spec.split_once('-') {
+                                    let start: usize = s.parse().unwrap_or(0);
+                                    let end: usize =
+                                        e.parse().unwrap_or(bytes.len() - 1).min(bytes.len() - 1);
+                                    let slice = bytes[start..=end].to_vec();
+                                    return HttpResponse::PartialContent()
+                                        .insert_header((
+                                            "Content-Range",
+                                            format!("bytes {start}-{end}/{}", bytes.len()),
+                                        ))
+                                        .body(slice);
+                                }
+                            }
+                        }
+                        HttpResponse::Ok().body(bytes.as_ref().clone())
+                    }
+                }),
+            )
+    })
+    .listen(listener)
+    .unwrap()
+    .run();
+
+    let srv_handle = server.handle();
+    tokio::spawn(server);
+
+    let _guard = cancel_test_lock().read().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dest = tmp.path().join("out.part");
+    let ticket = library::CANCEL.load(std::sync::atomic::Ordering::Relaxed);
+    let url = format!("http://{addr}/image.zip");
+    let (n, threads) = downloader::download_file_parallel(
+        &url,
+        payload.len() as u64,
+        &dest,
+        ticket,
+        |_, _, _, _| {},
+    )
+    .await
+    .unwrap();
+
+    srv_handle.stop(true).await;
+
+    assert_eq!(threads, 8);
+    assert_eq!(n as usize, payload.len());
+    assert_eq!(fs::read(&dest).unwrap(), payload);
+}
+
+fn avd_env_lock() -> &'static std::sync::Mutex<()> {
+    static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
+    LOCK.get_or_init(|| std::sync::Mutex::new(()))
+}
+
+#[test]
+fn native_avd_creation_is_instant_and_writes_optimal_config() {
+    let _env_guard = avd_env_lock().lock().unwrap();
+    let tmp = tempfile::tempdir().unwrap();
+    let sdk = tmp.path().join("sdk");
+    let img_dir = sdk.join("system-images/android-35/google_apis/x86_64");
+    fs::create_dir_all(&img_dir).unwrap();
+    fs::write(
+        img_dir.join("source.properties"),
+        "Pkg.Revision=9\nSystemImage.TagDisplay=Google APIs\n",
+    )
+    .unwrap();
+
+    let devices_dir = tmp.path().join("devices");
+    fs::create_dir_all(&devices_dir).unwrap();
+    // Point ANDROID_AVD_HOME to tmp so we don't touch the user's real ~/.android/avd
+    let avd_home = tmp.path().join("avd_home");
+    fs::create_dir_all(&avd_home).unwrap();
+    std::env::set_var("ANDROID_AVD_HOME", &avd_home);
+
+    let hw = avd_manager::HardwareOptions {
+        ram_mb: Some(4096),
+        cpu_cores: Some(4),
+        disk_gb: Some(6),
+        gpu_mode: Some("auto".into()),
+    };
+    let dev = avd_manager::create_avd(
+        &sdk,
+        "fast_test_dev",
+        "Fast Test",
+        35,
+        "x86_64",
+        "google_apis",
+        None,
+        Some(1080),
+        Some(2400),
+        Some(420),
+        true,
+        &hw,
+        &devices_dir,
+    )
+    .unwrap();
+
+    assert_eq!(dev.id, "fast_test_dev");
+    assert_eq!(dev.api_level, 35);
+    let ini = fs::read_to_string(devices_dir.join("fast_test_dev/config.ini")).unwrap();
+    assert!(ini.contains("hw.ramSize=4096M"));
+    assert!(ini.contains("hw.gpu.enabled=yes"));
+    assert!(ini.contains("hw.gpu.mode=auto"));
+    assert!(ini.contains("fastboot.forceFastBoot=yes"));
+    assert!(ini.contains("image.sysdir.1=system-images/android-35/google_apis/x86_64/"));
+    let ptr = fs::read_to_string(avd_home.join("soalth_fast_test_dev.ini")).unwrap();
+    assert!(ptr.contains("target=android-35"));
+    std::env::remove_var("ANDROID_AVD_HOME");
+}
+
+#[actix_web::test]
+async fn mcp_streamable_http_full_lifecycle() {
+    use actix_web::{test, web, App};
+    let _guard = api_test_lock().lock().await;
+    let (tmp, d) = fixture();
+    let s = state(tmp.path());
+    s.device_store.insert(&d).unwrap();
+    *api_server::API_TOKEN.lock().unwrap() = Some("mcp-secret-token".into());
+
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(s))
+            .configure(api_server::configure_routes),
+    )
+    .await;
+
+    // 1. Unauthenticated POST & GET must return 401 Unauthorized
+    let unauth = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .set_json(json!({"jsonrpc":"2.0","id":1,"method":"ping"}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(unauth.status(), 401);
+
+    let unauth_get =
+        test::call_service(&app, test::TestRequest::get().uri("/mcp").to_request()).await;
+    assert_eq!(unauth_get.status(), 401);
+
+    // 2. GET /mcp discovery with Authorization: Bearer token
+    let info: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::get()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(info["name"], "soalth");
+    assert_eq!(info["transport"], "streamable-http");
+    assert_eq!(info["toolsCount"], 23);
+    assert_eq!(info["resourcesCount"], 4);
+    assert_eq!(info["promptsCount"], 2);
+
+    // 3. initialize handshake returns protocolVersion + Mcp-Session-Id header
+    let init_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "initialize",
+                "params": {
+                    "protocolVersion": "2025-03-26",
+                    "capabilities": {},
+                    "clientInfo": { "name": "test-client", "version": "1.0" }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(init_resp.status(), 200);
+    let session_id = init_resp
+        .headers()
+        .get("mcp-session-id")
+        .expect("Mcp-Session-Id header missing")
+        .to_str()
+        .unwrap()
+        .to_string();
+    assert_eq!(session_id.len(), 32);
+    let init_body: Value = test::read_body_json(init_resp).await;
+    assert_eq!(init_body["result"]["protocolVersion"], "2025-03-26");
+    assert_eq!(init_body["result"]["serverInfo"]["name"], "soalth");
+
+    // 4. notifications/initialized returns 202 Accepted with empty body
+    let notif_resp = test::call_service(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .insert_header(("Mcp-Session-Id", session_id.as_str()))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "method": "notifications/initialized"
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(notif_resp.status(), 202);
+
+    // 5. tools/list returns all 23 tools with valid inputSchema (using x-api-token header too)
+    let tools_body: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("x-api-token", "mcp-secret-token"))
+            .set_json(json!({"jsonrpc":"2.0","id":2,"method":"tools/list"}))
+            .to_request(),
+    )
+    .await;
+    let tools = tools_body["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 23);
+    assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
+
+    // 6. tools/call -> list_devices & get_device
+    let list_body: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 3,
+                "method": "tools/call",
+                "params": { "name": "list_devices", "arguments": {} }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(list_body["result"]["isError"], false);
+    assert_eq!(list_body["result"]["structuredContent"]["count"], 1);
+    assert_eq!(
+        list_body["result"]["structuredContent"]["devices"][0]["id"],
+        "alpha"
+    );
+
+    let dev_body: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 4,
+                "method": "tools/call",
+                "params": { "name": "get_device", "arguments": { "id": "alpha" } }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(dev_body["result"]["isError"], false);
+    assert_eq!(
+        dev_body["result"]["structuredContent"]["resources"]["hw.ramSize"],
+        "2048"
+    );
+
+    // 7. tools/call on stopped device returns isError=true cleanly (not 500)
+    let stopped_err: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 5,
+                "method": "tools/call",
+                "params": { "name": "tap", "arguments": { "id": "alpha", "x": 100, "y": 200 } }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(stopped_err["result"]["isError"], true);
+    assert!(stopped_err["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("must be running"));
+
+    // 8. resources/list & resources/read (soalth://devices & soalth://workspace & soalth://openapi)
+    let res_list: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!({"jsonrpc":"2.0","id":6,"method":"resources/list"}))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(res_list["result"]["resources"].as_array().unwrap().len(), 4);
+
+    let res_read: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 7,
+                "method": "resources/read",
+                "params": { "uri": "soalth://devices" }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert!(res_read["result"]["contents"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("\"alpha\""));
+
+    // 9. prompts/list & prompts/get
+    let prompt_get: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 8,
+                "method": "prompts/get",
+                "params": { "name": "inspect-app-screen", "arguments": { "device_id": "alpha" } }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert!(prompt_get["result"]["messages"][0]["content"]["text"]
+        .as_str()
+        .unwrap()
+        .contains("ui_tree"));
+
+    // 10. Batch JSON-RPC request & unknown tool error
+    let batch: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .set_json(json!([
+                {"jsonrpc":"2.0","id":9,"method":"ping"},
+                {"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"does_not_exist"}}
+            ]))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(batch.as_array().unwrap().len(), 2);
+    assert_eq!(batch[0]["result"], json!({}));
+    assert_eq!(batch[1]["error"]["code"], -32602);
+
+    // 11. DELETE /mcp tears down session cleanly
+    let del_resp = test::call_service(
+        &app,
+        test::TestRequest::delete()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer mcp-secret-token"))
+            .insert_header(("Mcp-Session-Id", session_id.as_str()))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(del_resp.status(), 204);
+
+    *api_server::API_TOKEN.lock().unwrap() = None;
+}
+
+#[test]
+fn mcp_input_sanitizers_and_validators() {
+    assert_eq!(
+        mcp::format_adb_input_text("hello world").unwrap(),
+        "hello%sworld"
+    );
+    assert_eq!(mcp::format_adb_input_text("a&b;c").unwrap(), "a\\&b\\;c");
+    assert!(mcp::format_adb_input_text("").is_err());
+    assert!(mcp::format_adb_input_text("bad\nline").is_err());
+
+    assert_eq!(mcp::normalize_keyevent("back").unwrap(), "KEYCODE_BACK");
+    assert_eq!(
+        mcp::normalize_keyevent("KEYCODE_HOME").unwrap(),
+        "KEYCODE_HOME"
+    );
+    assert_eq!(mcp::normalize_keyevent("26").unwrap(), "26");
+    assert!(mcp::normalize_keyevent("BACK;rm -rf").is_err());
+
+    assert_eq!(
+        mcp::validate_open_url("myapp://profile/42?tab=info").unwrap(),
+        "myapp://profile/42?tab=info"
+    );
+    assert!(mcp::validate_open_url("not-a-url").is_err());
+    assert!(mcp::validate_open_url("https://a.com';id").is_err());
+}
+
+#[test]
+fn parse_avd_name_skips_daemon_and_ok_banners() {
+    assert_eq!(
+        emulator::parse_avd_name(
+            "* daemon not running; starting now at tcp:5037\r\n* daemon started successfully\r\nsoalth_testchess\r\nOK\r\n"
+        )
+        .as_deref(),
+        Some("soalth_testchess")
+    );
+    assert_eq!(
+        emulator::parse_avd_name("Android Console: type 'help'\nOK\n"),
+        None
+    );
+    assert_eq!(emulator::parse_avd_name("KO: missing auth\n"), None);
+}
+
+#[cfg(unix)]
+#[test]
+fn booting_device_never_drops_to_offline_and_recovers_via_getprop_fallback() {
+    use std::os::unix::fs::PermissionsExt;
+    let (tmp, mut device) = fixture();
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    device.port = port;
+    device.status = "starting".into();
+    let s = state(tmp.path());
+    s.device_store.insert(&device).unwrap();
+
+    let tools = tmp.path().join("platform-tools");
+    fs::create_dir(&tools).unwrap();
+    let adb = tools.join("adb");
+    let state_file = tmp.path().join("adb_mode");
+    fs::write(&state_file, "offline").unwrap();
+    fs::write(
+        &adb,
+        format!(
+            r#"#!/bin/sh
+mode=$(cat "{}")
+case "$*" in
+  devices)
+    if [ "$mode" = "offline" ]; then
+      echo "emulator-{port} offline"
+    else
+      echo "emulator-{port} device"
+    fi
+    ;;
+  *"emu avd name")
+    # Simulate Windows console auth mismatch failing emu avd name
+    echo "KO: missing authentication"
+    exit 1
+    ;;
+  *"getprop ro.boot.qemu.avd_name")
+    if [ "$mode" = "ready" ]; then echo "soalth_alpha"; else exit 1; fi
+    ;;
+  *"getprop sys.boot_completed")
+    if [ "$mode" = "ready" ]; then echo "1"; else echo "0"; fi
+    ;;
+  "reconnect offline")
+    exit 0
+    ;;
+  *) exit 1;;
+esac
+"#,
+            state_file.display()
+        ),
+    )
+    .unwrap();
+    fs::set_permissions(&adb, fs::Permissions::from_mode(0o700)).unwrap();
+    s.config.lock().unwrap().sdk_path = Some(tmp.path().to_string_lossy().into());
+
+    let mut misses = Default::default();
+    // Simulate > 60 ticks while ADB reports offline (previously flipped to "offline" at tick 61).
+    for _ in 0..70 {
+        s.refresh(&mut misses).unwrap();
+        assert_eq!(s.device("alpha").unwrap().status, "booting");
+    }
+
+    // Now ADB comes online as `device` and boots; `emu avd name` still fails,
+    // so `getprop ro.boot.qemu.avd_name` fallback must identify the device and mark it running.
+    fs::write(&state_file, "ready").unwrap();
+    s.refresh(&mut misses).unwrap();
+    assert_eq!(s.device("alpha").unwrap().status, "running");
+    assert_eq!(s.device("alpha").unwrap().port, port);
+    drop(listener);
+}
+
+#[cfg(unix)]
+#[test]
+fn offline_device_start_recovers_and_reports_immediate_emulator_crash() {
+    use std::os::unix::fs::PermissionsExt;
+    let _env_guard = avd_env_lock().lock().unwrap();
+    let (tmp, mut device) = fixture();
+    device.port = 5620;
+    device.status = "offline".into();
+
+    let avd_home = tmp.path().join("avd_home");
+    fs::create_dir_all(&avd_home).unwrap();
+    let ptr = avd_home.join("soalth_alpha.ini");
+    fs::write(
+        &ptr,
+        format!(
+            "avd.ini.encoding=UTF-8\npath={}\ntarget=android-31\n",
+            tmp.path().join("alpha").display()
+        ),
+    )
+    .unwrap();
+    std::env::set_var("ANDROID_AVD_HOME", &avd_home);
+
+    let emu_dir = tmp.path().join("emulator");
+    fs::create_dir_all(&emu_dir).unwrap();
+    let emu_bin = emu_dir.join("emulator");
+    // Simulate an emulator that immediately crashes with a virtualization error.
+    fs::write(
+        &emu_bin,
+        "#!/bin/sh\necho 'ERROR | x86_64 emulation currently requires hardware acceleration (WHPX/KVM).' >&2\nexit 1\n",
+    )
+    .unwrap();
+    fs::set_permissions(&emu_bin, fs::Permissions::from_mode(0o700)).unwrap();
+
+    let s = state(tmp.path());
+    s.config.lock().unwrap().sdk_path = Some(tmp.path().to_string_lossy().into());
+    s.device_store.insert(&device).unwrap();
+
+    // Starting an `offline` device must NOT fail with "Already active";
+    // it must clean up, spawn, detect the immediate crash, reset port to 0, and return the real error.
+    let err = s
+        .execute("start", "alpha", json!({"headless": true}))
+        .unwrap_err();
+    assert!(!err.contains("Already active"), "unexpected error: {err}");
+    assert!(err.contains("WHPX/KVM"), "expected log reason, got: {err}");
+    let after = s.device("alpha").unwrap();
+    assert_eq!(after.port, 0);
+    assert_eq!(after.status, "failed");
+
+    std::env::remove_var("ANDROID_AVD_HOME");
+}
+
+#[cfg(unix)]
+#[test]
+fn shutdown_all_stops_running_emulators_and_resets_state_cleanly() {
+    let _guard = cancel_test_lock().blocking_write();
+    let (tmp, mut device) = fixture();
+    device.port = 5624;
+    device.status = "running".into();
+    let s = state(tmp.path());
+    s.device_store.insert(&device).unwrap();
+    let lock_file = tmp.path().join("alpha/multiinstance.lock");
+    fs::write(&lock_file, "").unwrap();
+
+    // Track a real long-running child process to verify shutdown_all terminates & reaps it.
+    let child = std::process::Command::new("sleep")
+        .arg("60")
+        .spawn()
+        .unwrap();
+    let pid = child.id();
+    s.emulator_store
+        .processes
+        .lock()
+        .unwrap()
+        .insert("alpha".into(), emulator::TrackedChild { child, pid });
+
+    s.shutdown_all(None);
+    // Idempotent second call must return immediately.
+    s.shutdown_all(None);
+
+    assert!(s.emulator_store.processes.lock().unwrap().is_empty());
+    assert!(!library::pid_alive(pid));
+    let after = s.device("alpha").unwrap();
+    assert_eq!(after.status, "stopped");
+    assert_eq!(after.port, 0);
+    assert!(!lock_file.exists());
+    assert!(s
+        .execute("start", "alpha", Value::Null)
+        .unwrap_err()
+        .contains("shutting down"));
+}
+
+#[test]
+fn reconcile_on_startup_clears_stale_offline_ports_and_locks() {
+    let (tmp, mut device) = fixture();
+    device.port = 5626;
+    device.status = "offline".into();
+    let s = state(tmp.path());
+    s.device_store.insert(&device).unwrap();
+    let lock_file = tmp.path().join("alpha/multiinstance.lock");
+    fs::write(&lock_file, "").unwrap();
+
+    s.reconcile_on_startup();
+
+    let after = s.device("alpha").unwrap();
+    assert_eq!(after.status, "stopped");
+    assert_eq!(after.port, 0);
+    assert!(!lock_file.exists());
+}
+
+#[test]
+fn display_stream_parses_12_and_16_byte_screencap_downscales_and_encodes_slth() {
+    // 1. 16-byte API 28+ header, 4x4 RGBA_8888 downscaled to max_dim=2 (step=2 -> 2x2)
+    let mut raw16 = Vec::new();
+    raw16.extend_from_slice(&4u32.to_le_bytes());
+    raw16.extend_from_slice(&4u32.to_le_bytes());
+    raw16.extend_from_slice(&1u32.to_le_bytes()); // RGBA_8888
+    raw16.extend_from_slice(&1u32.to_le_bytes()); // colorspace (API 28+)
+    for y in 0..4u8 {
+        for x in 0..4u8 {
+            raw16.extend_from_slice(&[x * 10, y * 20, 128, 255]);
+        }
+    }
+    let f = display_stream::parse_and_downscale_screencap(&raw16, 2).unwrap();
+    assert_eq!((f.nat_w, f.nat_h), (4, 4));
+    assert_eq!((f.disp_w, f.disp_h), (2, 2));
+    assert_eq!(f.rgba.len(), 2 * 2 * 4);
+    assert_eq!(&f.rgba[0..4], &[0, 0, 128, 255]);
+    assert_eq!(&f.rgba[4..8], &[20, 0, 128, 255]);
+    assert_eq!(&f.rgba[8..12], &[0, 40, 128, 255]);
+    assert_eq!(&f.rgba[12..16], &[20, 40, 128, 255]);
+
+    let pkt = display_stream::encode_frame_packet(&f);
+    assert_eq!(&pkt[0..4], b"SLTH");
+    assert_eq!(u32::from_le_bytes(pkt[4..8].try_into().unwrap()), 4);
+    assert_eq!(u32::from_le_bytes(pkt[8..12].try_into().unwrap()), 4);
+    assert_eq!(u32::from_le_bytes(pkt[12..16].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(pkt[16..20].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(pkt[20..24].try_into().unwrap()), 16);
+    assert_eq!(&pkt[24..], &f.rgba[..]);
+
+    // 2. 12-byte API <= 27 header, 2x2 BGRA_8888 -> RGBA swizzle
+    let mut raw12_bgra = Vec::new();
+    raw12_bgra.extend_from_slice(&2u32.to_le_bytes());
+    raw12_bgra.extend_from_slice(&2u32.to_le_bytes());
+    raw12_bgra.extend_from_slice(&5u32.to_le_bytes()); // BGRA_8888
+    for _ in 0..4 {
+        raw12_bgra.extend_from_slice(&[10, 20, 30, 255]); // B=10, G=20, R=30, A=255
+    }
+    let fb = display_stream::parse_and_downscale_screencap(&raw12_bgra, 0).unwrap();
+    assert_eq!(&fb.rgba[0..4], &[30, 20, 10, 255]);
+
+    // 3. RGBX_8888 forces opaque alpha=255
+    let mut raw16_rgbx = Vec::new();
+    raw16_rgbx.extend_from_slice(&1u32.to_le_bytes());
+    raw16_rgbx.extend_from_slice(&1u32.to_le_bytes());
+    raw16_rgbx.extend_from_slice(&2u32.to_le_bytes()); // RGBX_8888
+    raw16_rgbx.extend_from_slice(&0u32.to_le_bytes());
+    raw16_rgbx.extend_from_slice(&[7, 8, 9, 0]);
+    let fx = display_stream::parse_and_downscale_screencap(&raw16_rgbx, 0).unwrap();
+    assert_eq!(&fx.rgba[0..4], &[7, 8, 9, 255]);
+
+    // 4. Truncated & invalid headers error cleanly
+    assert!(display_stream::parse_and_downscale_screencap(&raw16[..10], 0).is_err());
+    assert!(display_stream::parse_and_downscale_screencap(&raw16[..20], 0).is_err());
+
+    // 5. Monkey key name mapping & text encoding (uppercase, @, symbols, quotes, backslash, spaces)
+    assert_eq!(display_stream::monkey_key_name("3"), "KEYCODE_HOME");
+    assert_eq!(display_stream::monkey_key_name("4"), "KEYCODE_BACK");
+    assert_eq!(display_stream::monkey_key_name("26"), "KEYCODE_POWER");
+    assert_eq!(display_stream::monkey_key_name("187"), "KEYCODE_APP_SWITCH");
+    assert_eq!(
+        display_stream::monkey_key_name("KEYCODE_ENTER"),
+        "KEYCODE_ENTER"
+    );
+    assert_eq!(
+        display_stream::encode_monkey_text_lines("User@Gmail.com!"),
+        vec!["type User@Gmail.com!"]
+    );
+    assert_eq!(
+        display_stream::encode_monkey_text_lines("Hi \"A\"\\B"),
+        vec![
+            "type Hi",
+            "press KEYCODE_SPACE",
+            "key down KEYCODE_SHIFT_LEFT",
+            "press KEYCODE_APOSTROPHE",
+            "key up KEYCODE_SHIFT_LEFT",
+            "type A",
+            "key down KEYCODE_SHIFT_LEFT",
+            "press KEYCODE_APOSTROPHE",
+            "key up KEYCODE_SHIFT_LEFT",
+            "press KEYCODE_BACKSLASH",
+            "type B",
+        ]
+    );
+}
+
+#[test]
+fn scrcpy_h264_and_control_binary_protocol_encoders_match_v52_spec() {
+    // 1. SLH2 H.264 CONFIG & KEYFRAME packet framing (scrcpy v5.2: bit62=CONFIG, bit61=KEY_FRAME)
+    let sps = [0x00, 0x00, 0x00, 0x01, 0x67, 0x42, 0xe0, 0x1e];
+    let cfg_pkt = display_stream::encode_h264_packet(544, 1200, 1u64 << 62, &sps);
+    assert_eq!(&cfg_pkt[0..4], b"SLH2");
+    assert_eq!(u32::from_le_bytes(cfg_pkt[4..8].try_into().unwrap()), 544);
+    assert_eq!(u32::from_le_bytes(cfg_pkt[8..12].try_into().unwrap()), 1200);
+    assert_eq!(u32::from_le_bytes(cfg_pkt[12..16].try_into().unwrap()), 1); // CONFIG flag
+    assert_eq!(u32::from_le_bytes(cfg_pkt[20..24].try_into().unwrap()), 8);
+    assert_eq!(&cfg_pkt[24..], &sps[..]);
+
+    let key_pkt =
+        display_stream::encode_h264_packet(544, 1200, (1u64 << 61) | 33_333, &[0x65, 0x88]);
+    assert_eq!(u32::from_le_bytes(key_pkt[12..16].try_into().unwrap()), 2); // KEYFRAME flag
+    assert_eq!(
+        u32::from_le_bytes(key_pkt[16..20].try_into().unwrap()),
+        33_333
+    );
+
+    // 2. TYPE_INJECT_TOUCH_EVENT (32 bytes BE, finger pointer_id = -2)
+    let touch_down = display_stream::encode_scrcpy_touch(0, 272, 600, 544, 1200);
+    assert_eq!(touch_down[0], 2);
+    assert_eq!(touch_down[1], 0);
+    assert_eq!(
+        i64::from_be_bytes(touch_down[2..10].try_into().unwrap()),
+        -2
+    );
+    assert_eq!(
+        i32::from_be_bytes(touch_down[10..14].try_into().unwrap()),
+        272
+    );
+    assert_eq!(
+        i32::from_be_bytes(touch_down[14..18].try_into().unwrap()),
+        600
+    );
+    assert_eq!(
+        u16::from_be_bytes(touch_down[18..20].try_into().unwrap()),
+        544
+    );
+    assert_eq!(
+        u16::from_be_bytes(touch_down[20..22].try_into().unwrap()),
+        1200
+    );
+    assert_eq!(
+        u16::from_be_bytes(touch_down[22..24].try_into().unwrap()),
+        0xffff
+    );
+    let touch_up = display_stream::encode_scrcpy_touch(1, 272, 600, 544, 1200);
+    assert_eq!(u16::from_be_bytes(touch_up[22..24].try_into().unwrap()), 0);
+
+    // 3. TYPE_INJECT_SCROLL_EVENT (21 bytes BE)
+    let scroll = display_stream::encode_scrcpy_scroll(200, 400, 544, 1200, 0.0, -0.5);
+    assert_eq!(scroll[0], 3);
+    assert_eq!(i16::from_be_bytes(scroll[13..15].try_into().unwrap()), 0);
+    assert_eq!(
+        i16::from_be_bytes(scroll[15..17].try_into().unwrap()),
+        -16384
+    );
+
+    // 4. TYPE_INJECT_KEYCODE (DOWN + UP = 28 bytes BE)
+    assert_eq!(
+        display_stream::android_keycode_id("KEYCODE_POWER"),
+        Some(26)
+    );
+    assert_eq!(display_stream::android_keycode_id("KEYCODE_BACK"), Some(4));
+    assert_eq!(display_stream::android_keycode_id("187"), Some(187));
+    let key = display_stream::encode_scrcpy_key_press(26);
+    assert_eq!(key[0], 0);
+    assert_eq!(key[1], 0); // DOWN
+    assert_eq!(i32::from_be_bytes(key[2..6].try_into().unwrap()), 26);
+    assert_eq!(key[14], 0);
+    assert_eq!(key[15], 1); // UP
+    assert_eq!(i32::from_be_bytes(key[16..20].try_into().unwrap()), 26);
+
+    // 5. TYPE_INJECT_TEXT & TYPE_SET_CLIPBOARD (paste=true for Unicode/Vietnamese)
+    let txt = display_stream::encode_scrcpy_text("Admin@2026!");
+    assert_eq!(txt[0], 1);
+    assert_eq!(u32::from_be_bytes(txt[1..5].try_into().unwrap()), 11);
+    assert_eq!(&txt[5..], b"Admin@2026!");
+
+    let clip = display_stream::encode_scrcpy_clipboard_paste("Xin chào");
+    assert_eq!(clip[0], 9);
+    assert_eq!(clip[9], 1); // paste = true
+    assert_eq!(
+        u32::from_be_bytes(clip[10..14].try_into().unwrap()) as usize,
+        "Xin chào".len()
+    );
+    assert_eq!(&clip[14..], "Xin chào".as_bytes());
+
+    // 6. On-demand scrcpy-server v5.2 SHA-1 guard rejects tampered or wrong-size payloads
+    assert!(!display_stream::verify_scrcpy_sha1(b"not-a-valid-jar"));
+    assert!(!display_stream::verify_scrcpy_sha1(&vec![0u8; 734678]));
+}
+
+#[test]
+fn delete_permanently_removes_files_and_unblocks_image_uninstall() {
+    let (tmp, d) = fixture();
+    let pkg = "system-images;android-35;google_apis_playstore;x86_64";
+    let dev_dir = tmp.path().join(&d.id);
+    fs::write(
+        dev_dir.join("config.ini"),
+        "image.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\nhw.ramSize=4096\n",
+    )
+    .unwrap();
+
+    // Create fake SDK system image folder.
+    let sdk_dir = tmp.path().join("sdk");
+    let img_dir = sdk_dir.join("system-images/android-35/google_apis_playstore/x86_64");
+    fs::create_dir_all(&img_dir).unwrap();
+    fs::write(img_dir.join("source.properties"), "Pkg.Revision=1\n").unwrap();
+
+    let s = state(tmp.path());
+    s.config.lock().unwrap().sdk_path = Some(sdk_dir.to_string_lossy().into());
+    s.device_store.insert(&d).unwrap();
+
+    // Active device blocks uninstall with its clear name.
+    let err = studio::uninstall_system_image(&s, pkg).unwrap_err();
+    assert!(
+        err.contains("Alpha"),
+        "expected device name in error: {err}"
+    );
+    assert!(img_dir.is_dir());
+
+    // Delete device permanently removes folder and leaves nothing in .trash.
+    s.execute("delete", &d.id, Value::Null).unwrap();
+    assert!(!dev_dir.exists());
+    assert!(!tmp.path().join(".trash").exists());
+    assert!(s.device(&d.id).is_err());
+
+    // Legacy trash folder referencing the image must be auto-purged instead of blocking uninstall.
+    let legacy_trash = tmp.path().join(".trash/old_deleted-12345");
+    fs::create_dir_all(&legacy_trash).unwrap();
+    fs::write(
+        legacy_trash.join("config.ini"),
+        "image.sysdir.1=system-images/android-35/google_apis_playstore/x86_64/\n",
+    )
+    .unwrap();
+
+    studio::uninstall_system_image(&s, pkg).unwrap();
+    assert!(!legacy_trash.exists());
+    assert!(!img_dir.exists());
+    assert!(!sdk_dir.join("system-images/android-35").exists());
+}
+
+#[test]
+fn clean_uninstall_plan_and_selective_execution_respect_guards() {
+    let _guard = cancel_test_lock().blocking_write();
+    // 1. Strict MSI GUID validation prevents any command injection into msiexec.
+    assert!(uninstaller::is_valid_msi_guid(
+        "{E8F4A912-3C7B-4D1E-9A56-7B2C1D8E4F01}"
+    ));
+    assert!(!uninstaller::is_valid_msi_guid("not-a-guid"));
+    assert!(!uninstaller::is_valid_msi_guid(
+        "{E8F4A912-3C7B-4D1E-9A56-7B2C1D8E4F01} && calc"
+    ));
+
+    let (tmp, d) = fixture();
+    let sdk_tmp = tempfile::tempdir().unwrap();
+    let sdk_dir = sdk_tmp.path().join("sdk");
+    let img_dir = sdk_dir.join("system-images/android-35/google_apis_playstore/x86_64");
+    fs::create_dir_all(&img_dir).unwrap();
+    fs::write(img_dir.join("source.properties"), "Pkg.Revision=1\n").unwrap();
+    fs::write(img_dir.join("system.img"), vec![0u8; 4096]).unwrap();
+
+    // Safe SDK guard accepts valid SDK folders and rejects arbitrary folders.
+    assert!(uninstaller::is_safe_sdk_dir(&sdk_dir));
+    assert!(!uninstaller::is_safe_sdk_dir(tmp.path()));
+
+    let s = state(tmp.path());
+    s.config.lock().unwrap().sdk_path = Some(sdk_dir.to_string_lossy().into());
+    s.device_store.insert(&d).unwrap();
+
+    // 2. Plan reports live device & image counts and non-zero sizes.
+    let plan = uninstaller::plan(&s).unwrap();
+    assert_eq!(plan["items"]["devices"]["count"], 1);
+    assert_eq!(plan["items"]["systemImages"]["count"], 1);
+    assert!(plan["items"]["systemImages"]["bytes"].as_u64().unwrap() >= 4096);
+    assert_eq!(plan["items"]["androidSdk"]["exists"], true);
+
+    // 3. Selective cleanup removes devices & system images while preserving SDK root.
+    let res = uninstaller::execute(
+        &s,
+        &json!({
+            "stopEmulators": true,
+            "removeDevices": true,
+            "removeAppData": false,
+            "removeSystemImages": true,
+            "removeAndroidSdk": false,
+            "uninstallApp": false
+        }),
+    )
+    .unwrap();
+    assert_eq!(res["exiting"], false);
+    assert!(!tmp.path().join(&d.id).exists());
+    assert!(s.device_store.list().unwrap().is_empty());
+    assert!(!sdk_dir.join("system-images").exists());
+    assert!(sdk_dir.is_dir());
+
+    // 4. Full SDK cleanup removes verified SDK directory.
+    fs::create_dir_all(sdk_dir.join("platform-tools")).unwrap();
+    let res2 = uninstaller::execute(
+        &s,
+        &json!({
+            "stopEmulators": false,
+            "removeDevices": false,
+            "removeAppData": false,
+            "removeSystemImages": false,
+            "removeAndroidSdk": true,
+            "uninstallApp": false
+        }),
+    )
+    .unwrap();
+    assert!(res2["warnings"].as_array().unwrap().is_empty());
+    assert!(!sdk_dir.exists());
+}

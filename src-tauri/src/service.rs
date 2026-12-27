@@ -1,0 +1,915 @@
+use crate::{
+    adb_bridge,
+    api_server::AppState,
+    avd_manager::{self, HardwareOptions},
+    device::{error, Device, Res},
+    emulator::{self, command, SpawnOptions},
+    fingerprint, library as lib, paths, sdk,
+    set_proxy::ProxyConfig,
+};
+use serde_json::{json, Value as V};
+use std::{
+    fs,
+    path::PathBuf,
+    sync::{atomic::Ordering, Arc},
+    time::Duration,
+};
+use tauri::Emitter;
+
+fn text<'a>(v: &'a V, k: &str) -> &'a str {
+    v[k].as_str().unwrap_or("")
+}
+fn part(s: &str) -> bool {
+    !s.is_empty()
+        && s.bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"_-.".contains(&b))
+}
+pub fn package(s: &str) -> bool {
+    let parts: Vec<_> = s.split(';').collect();
+    matches!(parts.as_slice(), ["platform-tools"] | ["emulator"])
+        || matches!(parts.as_slice(),["system-images",api,tag,abi] if api.strip_prefix("android-").is_some_and(|n|n.parse::<u8>().is_ok())&&part(tag)&&part(abi))
+}
+impl AppState {
+    pub fn emit_progress(
+        &self,
+        id: &str,
+        op: &str,
+        stage: &str,
+        percent: Option<u8>,
+        detail: &str,
+    ) {
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(app) = guard.as_ref() {
+                let _ = app.emit(
+                    "operation-progress",
+                    json!({
+                        "id": id,
+                        "op": op,
+                        "stage": stage,
+                        "percent": percent,
+                        "detail": detail,
+                    }),
+                );
+            }
+        }
+    }
+
+    pub fn emit_devices_changed(&self) {
+        if let Ok(guard) = self.app_handle.lock() {
+            if let Some(app) = guard.as_ref() {
+                let _ = app.emit("devices-changed", json!(true));
+            }
+        }
+    }
+
+    pub fn sdk(&self) -> Res<PathBuf> {
+        self.config
+            .lock()
+            .map_err(error)?
+            .sdk_path
+            .as_ref()
+            .map(PathBuf::from)
+            .ok_or("Configure Android SDK first".into())
+    }
+    pub fn device(&self, id: &str) -> Res<Device> {
+        self.device_store.get(id).ok_or("Device not found".into())
+    }
+    pub fn execute(&self, op: &str, id: &str, v: V) -> Res<V> {
+        if self.emulator_store.is_shutting_down() {
+            return Err("Soalth is shutting down".into());
+        }
+        let ticket = lib::CANCEL.load(Ordering::Relaxed);
+        // Per-device locking: different devices can start/stop/create concurrently without stalling each other.
+        let lock_key = if id.is_empty() {
+            format!("__op_{op}")
+        } else {
+            id.to_string()
+        };
+        let lock = self.emulator_store.lock_for(&lock_key)?;
+        let _guard = lock.lock().map_err(error)?;
+        lib::check(ticket)?;
+        lib::PROGRESS.store(0, Ordering::Relaxed);
+        lib::PROGRESS_TOTAL.store(0, Ordering::Relaxed);
+        let result = self.perform(op, id, v, ticket);
+        if result.is_ok() && op == "stop" {
+            if let Ok(d) = self.device(id) {
+                if self
+                    .device_store
+                    .preferences(id, None)
+                    .is_ok_and(|p| p["automatic"].as_bool() == Some(true))
+                {
+                    self.emit_progress(id, "stop", "Auto-backing up device…", Some(85), "");
+                    if let Err(e) = lib::auto_backup(&self.device_store, &d, ticket) {
+                        self.device_store.event(&format!("Backup {id}: {e}"));
+                        self.emit_progress(id, op, "Done", Some(100), "");
+                        self.emit_devices_changed();
+                        return Err(format!("Stopped. Automatic backup failed: {e}"));
+                    }
+                }
+            }
+        }
+        self.emit_progress(id, op, "Done", Some(100), "");
+        self.emit_devices_changed();
+        self.device_store.event(&format!(
+            "{op} {id} • {}",
+            result.as_ref().err().map(String::as_str).unwrap_or("OK")
+        ));
+        result
+    }
+    fn perform(&self, op: &str, id: &str, v: V, ticket: u64) -> Res<V> {
+        let s = &self.device_store;
+        let name = text(&v, "name");
+        let path = PathBuf::from(text(&v, "path"));
+        let cfg = self.config.lock().map_err(error)?.clone();
+        if op == "import" {
+            if !path.is_absolute() {
+                return Err("Choose an absolute path".into());
+            }
+            self.emit_progress("", "import", "Importing device…", Some(15), name);
+            return Ok(json!(lib::import(s, name, &path, None, ticket)?));
+        }
+        if op == "recover" {
+            if !crate::device::valid(id) || s.list()?.iter().any(|d| d.id == id) {
+                return Err("Invalid recovery target".into());
+            }
+            let dir = s.devices_dir.join(id);
+            lib::idle(&dir)?;
+            let avd_name = format!("soalth_{id}");
+            let pointer = lib::pointer(&avd_name)?;
+            let content = fs::read_to_string(dir.join("config.ini")).map_err(error)?;
+            let api_level = lib::api_from_ini(&content)?;
+            if pointer.exists() {
+                lib::verify(&pointer, &dir)?
+            } else {
+                avd_manager::register_avd_at_path(&avd_name, &dir)?
+            }
+            let d = Device {
+                id: id.into(),
+                display_name: id.into(),
+                avd_name,
+                profile: None,
+                fingerprint_profile: None,
+                api_level,
+                status: "stopped".into(),
+                port: 0,
+                root_enabled: false,
+                adb_enabled: true,
+                writable_system: false,
+                created_at: chrono::Utc::now().to_rfc3339(),
+            };
+            s.insert(&d)?;
+            return Ok(json!(d));
+        }
+        if op == "create" {
+            self.emit_progress("", "create", "Validating configuration…", Some(15), name);
+            let id = lib::available(s, name)?;
+            let sdk = self.sdk()?;
+            sdk::check_sdk_tools(&sdk)?;
+            let abi = v["abi"].as_str().unwrap_or(&cfg.default_abi);
+            let tag = v["tag"].as_str().unwrap_or(&cfg.default_tag);
+            if !part(abi) || !part(tag) {
+                return Err("Invalid ABI or tag".into());
+            }
+            let fp = if let Some(n) = v["fingerprint_profile"].as_str() {
+                Some(
+                    fingerprint::list_profiles(&paths::profiles_dir())
+                        .into_iter()
+                        .find(|p| p.name == n)
+                        .ok_or("Unknown profile")?,
+                )
+            } else {
+                None
+            };
+            if !v["api_level"].is_null()
+                && !v["api_level"]
+                    .as_u64()
+                    .is_some_and(|n| (1..=255).contains(&n))
+            {
+                return Err("Invalid API level".into());
+            }
+            let level = fp
+                .as_ref()
+                .and_then(fingerprint::api_level)
+                .or_else(|| v["api_level"].as_u64()?.try_into().ok())
+                .unwrap_or(cfg.default_api_level);
+            let hw_opts = HardwareOptions {
+                ram_mb: v["ram_mb"].as_u64().and_then(|n| u32::try_from(n).ok()),
+                cpu_cores: v["cpu_cores"].as_u64().and_then(|n| u8::try_from(n).ok()),
+                disk_gb: v["disk_gb"].as_u64().and_then(|n| u16::try_from(n).ok()),
+                gpu_mode: v["gpu_mode"].as_str().map(String::from),
+            };
+            self.emit_progress(
+                &id,
+                "create",
+                "Creating AVD & optimizing hardware…",
+                Some(45),
+                &format!("API {level} · {abi}"),
+            );
+            let d = avd_manager::create_avd(
+                &sdk,
+                &id,
+                name,
+                level,
+                abi,
+                tag,
+                fp.as_ref().map(|p| p.name.clone()),
+                fp.as_ref().map(|p| p.resolution_w),
+                fp.as_ref().map(|p| p.resolution_h),
+                fp.as_ref().map(|p| p.dpi),
+                v["hardware_keyboard"].as_bool().unwrap_or(true),
+                &hw_opts,
+                &s.devices_dir,
+            )?;
+            self.emit_progress(&id, "create", "Registering device…", Some(90), name);
+            s.insert(&d)?;
+            return Ok(json!(d));
+        }
+        let mut d = self.device(id)?;
+        let dir = s.devices_dir.join(id);
+        if matches!(op, "clone" | "delete" | "export" | "resources" | "optimize") && d.port != 0 {
+            return Err("Stop device first".into());
+        }
+        match op {
+            "clone" => {
+                self.emit_progress(id, "clone", "Cloning device files…", Some(20), name);
+                return Ok(json!(lib::import(s, name, &dir, Some(d), ticket)?));
+            }
+            "export" => {
+                if !path.is_absolute() {
+                    return Err("Choose a backup directory".into());
+                }
+                self.emit_progress(id, "export", "Compressing backup archive…", Some(20), "");
+                return Ok(json!(lib::export(s, &d, &path, ticket)?));
+            }
+            "edit" => {
+                if !name.trim().is_empty() {
+                    d.display_name = name.trim().into();
+                    s.update(&d)?
+                }
+                return s.preferences(id, Some(v));
+            }
+            "resources" => {
+                lib::idle(&dir)?;
+                resources(&dir, v)?;
+                return Ok(json!("Saved"));
+            }
+            "optimize" => {
+                lib::idle(&dir)?;
+                let summary = avd_manager::optimize_config_ini(&dir, d.api_level)?;
+                return Ok(json!(summary));
+            }
+            "delete" => {
+                self.emit_progress(id, "delete", "Checking device locks…", Some(25), "");
+                lib::idle(&dir)?;
+                let pointer = lib::pointer(&d.avd_name)?;
+                if pointer.try_exists().map_err(error)? {
+                    lib::verify(&pointer, &dir)?;
+                }
+                self.emit_progress(id, "delete", "Deleting device files…", Some(55), "");
+                let trash = s.devices_dir.join(".trash");
+                fs::create_dir_all(&trash).map_err(error)?;
+                if trash.is_symlink() {
+                    return Err("Invalid trash folder".into());
+                }
+                let dst = trash.join(format!("{id}-{}", chrono::Utc::now().timestamp_millis()));
+                lib::rename_retry(&dir, &dst)?;
+                let cleanup = (|| -> Res<()> {
+                    self.proxy_store.save(id, None)?;
+                    if pointer.exists() {
+                        fs::remove_file(&pointer).map_err(error)?
+                    }
+                    s.remove(id)
+                })();
+                if let Err(e) = cleanup {
+                    let _ = lib::rename_retry(&dst, &dir);
+                    if !lib::pointer(&d.avd_name)?.exists() {
+                        let _ = avd_manager::register_avd_at_path(&d.avd_name, &dir);
+                    }
+                    return Err(e);
+                }
+                self.emit_progress(id, "delete", "Freeing disk space…", Some(85), "");
+                lib::remove_dir_retry(&dst)?;
+                let _ = fs::remove_dir(&trash);
+                return Ok(json!({"deleted":id,"permanent":true}));
+            }
+            _ => {}
+        }
+        let sdk = self.sdk()?;
+        match op {
+            "start" => {
+                let cold_boot = v["cold_boot"].as_bool().unwrap_or(false);
+                let headless = v["headless"].as_bool().unwrap_or(cfg.default_headless);
+                let restart = v["restart"].as_bool().unwrap_or(false);
+                let writable_system = v["writable_system"].as_bool().unwrap_or(false);
+                if d.port != 0 {
+                    let child_alive = self
+                        .emulator_store
+                        .processes
+                        .lock()
+                        .ok()
+                        .and_then(|mut m| {
+                            m.get_mut(&d.id)
+                                .map(|t| t.child.try_wait().ok().flatten().is_none())
+                        })
+                        .unwrap_or(false);
+                    let stuck_or_restart = restart
+                        || matches!(d.status.as_str(), "offline" | "unresponsive" | "failed");
+                    let stale_port = !child_alive
+                        && emulator::free(d.port)
+                        && matches!(
+                            d.status.as_str(),
+                            "starting" | "booting" | "stopping" | "running"
+                        );
+                    if stuck_or_restart {
+                        self.emit_progress(
+                            id,
+                            "start",
+                            "Cleaning up previous session…",
+                            Some(10),
+                            &format!("Port {}", d.port),
+                        );
+                        self.emulator_store.stop(&sdk, &d, &dir, true)?;
+                        d.reset();
+                        s.update(&d)?;
+                        self.emit_devices_changed();
+                    } else if stale_port {
+                        lib::clean_stale_locks(&dir);
+                        d.reset();
+                        s.update(&d)?;
+                        self.emit_devices_changed();
+                    } else {
+                        if !headless {
+                            if let Ok(guard) = self.app_handle.lock() {
+                                if let Some(app) = guard.as_ref() {
+                                    let app_c = app.clone();
+                                    let id_c = d.id.clone();
+                                    let name_c = d.display_name.clone();
+                                    let port_c = d.port;
+                                    let _ = app.run_on_main_thread(move || {
+                                        let _ = crate::studio::open_display_window_for(
+                                            &app_c, &id_c, &name_c, port_c,
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                        let msg = match d.status.as_str() {
+                            "running" => "Device is already running",
+                            "starting" | "booting" => "Device is already starting",
+                            _ => "Already active",
+                        };
+                        return Err(msg.into());
+                    }
+                }
+                if !sdk::get_emulator_path(&sdk).is_file() {
+                    return Err(
+                        "Android Emulator binary not found in SDK. Install emulator in Workspace."
+                            .into(),
+                    );
+                }
+                self.emit_progress(id, "start", "Checking locks & config…", Some(20), "");
+                lib::idle(&dir)?;
+                lib::verify(&lib::pointer(&d.avd_name)?, &dir)?;
+                self.emit_progress(id, "start", "Allocating emulator port…", Some(45), "");
+                d.port = emulator::choose(&s.list()?)?;
+                d.status = "starting".into();
+                s.update(&d)?;
+                self.emit_devices_changed();
+                self.emit_progress(
+                    id,
+                    "start",
+                    if cold_boot {
+                        "Launching cold boot…"
+                    } else {
+                        "Launching emulator…"
+                    },
+                    Some(75),
+                    &format!("Port {}", d.port),
+                );
+                // Always suppress the stock Google Qt emulator window (-no-window);
+                // Soalth renders its own detached custom hardware Display window when !headless.
+                if let Err(e) = self.emulator_store.spawn(
+                    &sdk,
+                    &d,
+                    &dir,
+                    SpawnOptions {
+                        headless: true,
+                        cold_boot,
+                        writable_system,
+                    },
+                ) {
+                    d.reset();
+                    d.status = "failed".into();
+                    s.update(&d)?;
+                    return Err(e);
+                }
+                if let Some(reason) = self
+                    .emulator_store
+                    .check_immediate_crash(&d.id, d.port, &dir)
+                {
+                    lib::clean_stale_locks(&dir);
+                    d.reset();
+                    d.status = "failed".into();
+                    s.update(&d)?;
+                    self.emit_devices_changed();
+                    return Err(format!("Emulator failed to start: {reason}"));
+                }
+                if !headless {
+                    if let Ok(guard) = self.app_handle.lock() {
+                        if let Some(app) = guard.as_ref() {
+                            let app_c = app.clone();
+                            let id_c = d.id.clone();
+                            let name_c = d.display_name.clone();
+                            let port_c = d.port;
+                            let _ = app.run_on_main_thread(move || {
+                                let _ = crate::studio::open_display_window_for(
+                                    &app_c, &id_c, &name_c, port_c,
+                                );
+                            });
+                        }
+                    }
+                }
+                Ok(json!({"port":d.port,"status":d.status}))
+            }
+            "stop" => {
+                let force = v["force"].as_bool().unwrap_or(false);
+                if d.port > 0 {
+                    if !force
+                        && self
+                            .rec_store
+                            .children
+                            .lock()
+                            .map_err(error)?
+                            .contains_key(id)
+                    {
+                        return Err("Finish recording first".into());
+                    }
+                    d.status = "stopping".into();
+                    s.update(&d)?;
+                    self.emit_devices_changed();
+                    // Detach scrcpy-server & close Display Window FIRST so MediaCodec/SurfaceFlinger
+                    // release GPU surfaces cleanly before QEMU tears down (avoids Windows headless crash).
+                    crate::display_stream::close_device_session(id);
+                    if let Ok(guard) = self.app_handle.lock() {
+                        if let Some(app) = guard.as_ref() {
+                            crate::studio::close_display_window_for(app, id);
+                        }
+                    }
+                    std::thread::sleep(Duration::from_millis(120));
+                    self.emit_progress(
+                        id,
+                        "stop",
+                        if force {
+                            "Force stopping emulator…"
+                        } else {
+                            "Stopping emulator cleanly…"
+                        },
+                        Some(35),
+                        &format!("Port {}", d.port),
+                    );
+                    if let Err(e) = self.emulator_store.stop(&sdk, &d, &dir, force) {
+                        d.status = "unresponsive".into();
+                        s.update(&d)?;
+                        return Err(e);
+                    }
+                } else {
+                    crate::display_stream::close_device_session(id);
+                    if let Ok(guard) = self.app_handle.lock() {
+                        if let Some(app) = guard.as_ref() {
+                            crate::studio::close_display_window_for(app, id);
+                        }
+                    }
+                    lib::clean_stale_locks(&dir);
+                }
+                self.emit_progress(id, "stop", "Releasing locks & state…", Some(90), "");
+                d.reset();
+                s.update(&d)?;
+                Ok(json!({"status":"stopped"}))
+            }
+            "proxy" => {
+                if d.status != "running" {
+                    return Err("Device must be running".into());
+                }
+                let pc: ProxyConfig = serde_json::from_value(v).map_err(error)?;
+                apply_proxy(&sdk, &d, &pc)?;
+                self.proxy_store.save(id, pc.enabled.then_some(pc))?;
+                Ok(json!({"status":"ok"}))
+            }
+            "snapshot" => {
+                if d.status != "running" {
+                    return Err("Device must be running".into());
+                }
+                let action = text(&v, "action");
+                let mut args = vec!["emu", "avd", "snapshot", action];
+                if action != "list" {
+                    if !matches!(action, "load" | "save" | "delete") || !part(name) {
+                        return Err("Invalid snapshot".into());
+                    }
+                    args.push(name)
+                }
+                Ok(json!(command(&sdk, d.port, &args)?))
+            }
+            _ => Err("Unknown operation".into()),
+        }
+    }
+    /// Cleanly stop all running emulators, active screen recordings, API server, and display windows
+    /// before Soalth exits. Safe to call multiple times (idempotent via `begin_shutdown`).
+    pub fn shutdown_all(&self, app: Option<&tauri::AppHandle>) {
+        if self.emulator_store.begin_shutdown() {
+            return;
+        }
+        lib::CANCEL.fetch_add(1, Ordering::Relaxed);
+        crate::display_stream::close_all_sessions();
+        let _ = crate::api_server::stop_api_server();
+        if let Some(app) = app {
+            crate::studio::close_all_display_windows(app);
+        }
+
+        // Terminate any active screen recordings so no stray `adb shell screenrecord` child remains.
+        if let Ok(mut recs) = self.rec_store.children.lock() {
+            for (_, mut child) in recs.drain() {
+                let _ = child.kill();
+                let _ = child.wait();
+            }
+        }
+
+        let sdk = self.sdk().ok();
+        let tracked_ids: std::collections::HashSet<String> = self
+            .emulator_store
+            .processes
+            .lock()
+            .map(|m| m.keys().cloned().collect())
+            .unwrap_or_default();
+        let active_devices: Vec<Device> = self
+            .device_store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .filter(|d| d.port != 0 || tracked_ids.contains(&d.id))
+            .collect();
+
+        // Stop all active emulators in parallel (4s graceful flush, then force tree/orphan kill).
+        std::thread::scope(|scope| {
+            for mut d in active_devices {
+                let sdk_ref = sdk.as_deref();
+                scope.spawn(move || {
+                    let lock = self.emulator_store.lock_for(&d.id).ok();
+                    let _guard = lock.as_ref().and_then(|l| l.lock().ok());
+                    let dir = self.device_store.devices_dir.join(&d.id);
+                    let _ = self
+                        .emulator_store
+                        .stop_with_timeout(sdk_ref, &d, &dir, false, 4);
+                    lib::clean_stale_locks(&dir);
+                    d.reset();
+                    let _ = self.device_store.update(&d);
+                    self.device_store
+                        .event(&format!("{} • stopped (app exit)", d.id));
+                });
+            }
+        });
+
+        // Final sweep for any tracked child handle not present in the device list.
+        if let Ok(mut children) = self.emulator_store.processes.lock() {
+            for (_, mut tracked) in children.drain() {
+                let _ = tracked.child.kill();
+                let _ = tracked.child.wait();
+            }
+        }
+    }
+
+    /// Reconcile any leftover `port != 0` devices after an unexpected crash or hard kill.
+    /// - Dead port -> cleans stale locks and resets immediately to `stopped`.
+    /// - Healthy running emulator -> re-adopts immediately as `running`.
+    /// - Hung/unresponsive orphan -> force-stops, cleans locks, and resets to `stopped`.
+    pub fn reconcile_on_startup(&self) {
+        let Ok(list) = self.device_store.list() else {
+            return;
+        };
+        let sdk = self.sdk().ok();
+        let mut changed = false;
+        for dev in list {
+            if dev.port == 0 {
+                continue;
+            }
+            let Ok(lock) = self.emulator_store.lock_for(&dev.id) else {
+                continue;
+            };
+            let Ok(_guard) = lock.try_lock() else {
+                continue;
+            };
+            let Ok(mut d) = self.device(&dev.id) else {
+                continue;
+            };
+            if d.port == 0 {
+                continue;
+            }
+            let dir = self.device_store.devices_dir.join(&d.id);
+            if emulator::free(d.port) {
+                lib::clean_stale_locks(&dir);
+                d.reset();
+                let _ = self.device_store.update(&d);
+                self.device_store
+                    .event(&format!("{} • cleared stale session on startup", d.id));
+                changed = true;
+            } else {
+                let healthy = sdk.as_deref().is_some_and(|sdk_path| {
+                    emulator::owned(sdk_path, &d)
+                        && command(
+                            sdk_path,
+                            d.port,
+                            &["shell", "getprop", "sys.boot_completed"],
+                        )
+                        .is_ok_and(|x| x == "1")
+                });
+                if healthy {
+                    d.status = "running".into();
+                    let _ = self.device_store.update(&d);
+                    changed = true;
+                } else {
+                    let _ =
+                        self.emulator_store
+                            .stop_with_timeout(sdk.as_deref(), &d, &dir, true, 0);
+                    lib::clean_stale_locks(&dir);
+                    d.reset();
+                    let _ = self.device_store.update(&d);
+                    self.device_store
+                        .event(&format!("{} • cleaned orphaned emulator on startup", d.id));
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.emit_devices_changed();
+        }
+    }
+
+    pub fn monitor(self: Arc<Self>) {
+        std::thread::spawn(move || {
+            self.reconcile_on_startup();
+            let mut misses = std::collections::HashMap::<String, u32>::new();
+            while !self.emulator_store.is_shutting_down() {
+                let next_secs = match self.refresh(&mut misses) {
+                    Ok(secs) => secs,
+                    Err(e) => {
+                        eprintln!("{e}");
+                        3
+                    }
+                };
+                std::thread::sleep(Duration::from_secs(next_secs));
+            }
+        });
+    }
+    pub(crate) fn refresh(&self, misses: &mut std::collections::HashMap<String, u32>) -> Res<u64> {
+        let Ok(sdk) = self.sdk() else {
+            return Ok(5);
+        };
+        let s = &self.device_store;
+        let list = s.list()?;
+        if list.is_empty() {
+            return Ok(5);
+        }
+
+        let bytes = emulator::adb(&sdk, &["devices"], 10)?;
+        let mut names = std::collections::HashMap::new();
+        let mut port_owners = std::collections::HashMap::new();
+        let mut adb_states = std::collections::HashMap::new();
+        for line in String::from_utf8_lossy(&bytes).lines() {
+            let mut parts = line.split_whitespace();
+            let Some(p) = parts
+                .next()
+                .and_then(|serial| serial.strip_prefix("emulator-"))
+                .and_then(|n| n.parse::<u16>().ok())
+            else {
+                continue;
+            };
+            let state = parts.next().unwrap_or("");
+            adb_states.insert(p, state.to_string());
+            if let Some(avd_name) = emulator::detect_avd_name(&sdk, p, state) {
+                port_owners.insert(p, avd_name.clone());
+                names.insert(avd_name, p);
+            }
+        }
+        let mut changed = false;
+        let mut any_transitioning = false;
+        for dev in list {
+            let Ok(lock) = self.emulator_store.lock_for(&dev.id) else {
+                continue;
+            };
+            let Ok(_guard) = lock.try_lock() else {
+                any_transitioning = true;
+                continue;
+            };
+            let Ok(mut d) = self.device(&dev.id) else {
+                continue;
+            };
+            let old = d.status.clone();
+            let port = d.port;
+            let mut children = self.emulator_store.processes.lock().map_err(error)?;
+            let mut failed = false;
+            if let Some(tracked) = children.get_mut(&d.id) {
+                if let Some(status) = tracked.child.try_wait().map_err(error)? {
+                    children.remove(&d.id);
+                    failed = !status.success();
+                }
+            }
+            let active = children.contains_key(&d.id);
+            drop(children);
+            let missed = misses.entry(d.id.clone()).or_default();
+
+            // Primary match: verified AVD name via `emu avd name` or `getprop ro.boot.qemu.avd_name`.
+            // Fallback match: our own tracked active process is online (`device`) on its assigned port
+            // and no other AVD claims that port (protects against Windows console auth token mismatches).
+            let matched_port = names.get(&d.avd_name).copied().or_else(|| {
+                if port != 0
+                    && active
+                    && adb_states.get(&port).is_some_and(|st| st == "device")
+                    && !port_owners.contains_key(&port)
+                {
+                    Some(port)
+                } else {
+                    None
+                }
+            });
+
+            if let Some(p) = matched_port {
+                d.port = p;
+                let adb_ready = adb_states.get(&p).is_some_and(|st| st == "device");
+                if adb_ready
+                    && command(&sdk, p, &["shell", "getprop", "sys.boot_completed"])
+                        .is_ok_and(|x| x == "1")
+                {
+                    *missed = 0;
+                    d.status = "running".into();
+                } else {
+                    *missed += 1;
+                    if adb_states.get(&p).is_some_and(|st| st == "offline")
+                        && (*missed == 15 || *missed == 35)
+                    {
+                        let _ = emulator::adb(&sdk, &["reconnect", "offline"], 3);
+                    }
+                    // Allow up to ~5 minutes (300 ticks) for first cold boot before flagging unresponsive.
+                    if *missed > 300 {
+                        d.status = "unresponsive".into();
+                    } else if old == "running" && *missed >= 3 {
+                        d.status = "offline".into();
+                    } else if old != "running" {
+                        d.status = "booting".into();
+                    }
+                }
+            } else if port != 0 {
+                *missed += 1;
+                let port_free = emulator::free(port);
+                if !active && port_free && (failed || old == "offline" || *missed >= 3) {
+                    d.reset();
+                    if failed {
+                        d.status = "failed".into();
+                        if let Some(err_detail) =
+                            emulator::extract_emulator_error(&s.devices_dir.join(&d.id))
+                        {
+                            s.event(&format!("{} • failed: {}", d.id, err_detail));
+                        }
+                    } else {
+                        lib::clean_stale_locks(&s.devices_dir.join(&d.id));
+                    }
+                    *missed = 0;
+                } else if *missed > 300 {
+                    d.status = "unresponsive".into();
+                } else if old == "starting" || old == "booting" {
+                    // Never drop an actively booting emulator to `offline` while its process or port is alive.
+                    if adb_states.get(&port).is_some_and(|st| st == "offline")
+                        && (*missed == 15 || *missed == 35)
+                    {
+                        let _ = emulator::adb(&sdk, &["reconnect", "offline"], 3);
+                    }
+                    if adb_states.contains_key(&port) || old == "booting" {
+                        d.status = "booting".into();
+                    }
+                } else if old == "running" && *missed < 3 {
+                    // Absorb brief 1–2 tick ADB hiccups without flapping to offline.
+                } else {
+                    d.status = "offline".into();
+                }
+            }
+            if matches!(d.status.as_str(), "starting" | "booting" | "stopping") {
+                any_transitioning = true;
+            }
+            if d.status != old || port != d.port {
+                changed = true;
+                s.update(&d)?;
+                s.event(&format!("{} • {}", d.id, d.status));
+                if d.status == "running" {
+                    // Run post-boot proxy & fingerprint setup asynchronously so it doesn't stall
+                    // status updates for other running/booting devices.
+                    let sdk_bg = sdk.clone();
+                    let dev_bg = d.clone();
+                    let proxy_bg = self.proxy_store.get(&d.id);
+                    let store_bg = self.device_store.clone();
+                    std::thread::spawn(move || {
+                        if let Some(pc) = proxy_bg {
+                            if let Err(e) = apply_proxy(&sdk_bg, &dev_bg, &pc) {
+                                store_bg.event(&e);
+                            }
+                        }
+                        if let Some(n) = &dev_bg.fingerprint_profile {
+                            if let Some(fp) = fingerprint::list_profiles(&paths::profiles_dir())
+                                .iter()
+                                .find(|p| &p.name == n)
+                            {
+                                if let Err(e) = fingerprint::apply_to_device(
+                                    &sdk_bg,
+                                    &format!("emulator-{}", dev_bg.port),
+                                    fp,
+                                ) {
+                                    store_bg.event(&e);
+                                }
+                            }
+                        }
+                    });
+                }
+            }
+        }
+        if changed {
+            self.emit_devices_changed();
+        }
+        let any_running = s
+            .list()
+            .is_ok_and(|all| all.iter().any(|d| d.port != 0 || d.status == "running"));
+        Ok(if any_transitioning {
+            1
+        } else if any_running {
+            3
+        } else {
+            6
+        })
+    }
+}
+fn apply_proxy(sdk: &std::path::Path, d: &Device, p: &ProxyConfig) -> Res<()> {
+    if p.enabled && (!part(&p.host) || p.port == 0) {
+        return Err("Invalid proxy".into());
+    }
+    let value = if p.enabled {
+        format!("{}:{}", p.host, p.port)
+    } else {
+        ":0".into()
+    };
+    adb_bridge::shell(
+        sdk,
+        &format!("emulator-{}", d.port),
+        &format!("settings put global http_proxy {value}"),
+    )?;
+    Ok(())
+}
+fn resources(dir: &std::path::Path, v: V) -> Res<()> {
+    let mut updates: Vec<(&str, String)> = Vec::new();
+    for (key, min, max) in [
+        ("hw.cpu.ncore", 1, 32),
+        ("hw.ramSize", 512, 65536),
+        ("hw.lcd.width", 240, 7680),
+        ("hw.lcd.height", 240, 7680),
+        ("hw.lcd.density", 72, 1000),
+        ("hw.lcd.vsync", 15, 240),
+        ("disk.dataPartition.size", 1, 512),
+        ("vm.heapSize", 128, 2048),
+        ("hw.gpu.mode", 0, 0),
+    ] {
+        if v[key].is_null() {
+            continue;
+        }
+        if max == 0 {
+            let mode = text(&v, key);
+            if !matches!(
+                mode,
+                "auto" | "host" | "software" | "swiftshader" | "swiftshader_indirect" | "off"
+            ) {
+                return Err("Invalid GPU mode".into());
+            }
+            updates.push((
+                "hw.gpu.enabled",
+                if mode == "off" { "no" } else { "yes" }.into(),
+            ));
+            updates.push((key, mode.into()));
+        } else {
+            let n = v[key]
+                .as_u64()
+                .filter(|n| (min..=max).contains(n))
+                .ok_or(format!("Invalid {key}"))?;
+            let val = if key == "disk.dataPartition.size" {
+                format!("{n}G")
+            } else if key == "hw.ramSize" {
+                format!("{n}M")
+            } else {
+                n.to_string()
+            };
+            updates.push((key, val));
+        }
+    }
+    if let Some(enabled) = v["hw.gpu.enabled"].as_str() {
+        if matches!(enabled, "yes" | "no") {
+            updates.push(("hw.gpu.enabled", enabled.into()));
+        }
+    }
+    if updates.is_empty() {
+        return Ok(());
+    }
+    avd_manager::update_config_ini(dir, &updates)
+}

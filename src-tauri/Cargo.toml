@@ -1,0 +1,42 @@
+[package]
+name = "soalth"
+version = "1.0.0"
+description = "Soalth — Android Emulator Manager"
+authors = ["Soalth"]
+edition = "2021"
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+tempfile = "3"
+tar = "0.4"
+flate2 = "1"
+base64 = "0.22"
+fs2 = "0.4"
+wait-timeout = "0.2"
+tauri-plugin-updater = "2"
+tauri = { version = "2", features = ["tray-icon"] }
+tauri-plugin-dialog = "2"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+dirs = "5"
+chrono = { version = "0.4", features = ["serde"] }
+actix-web = "4"
+actix-rt = "2"
+tokio = { version = "1", features = ["full"] }
+bytes = "1"
+futures = "0.3"
+dunce = "1"
+rand = "0.8"
+rusqlite = { version = "0.37", features = ["bundled"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider", "stream", "system-proxy"] }
+rustls = { version = "0.23", default-features = false, features = ["ring"] }
+zip = { version = "9", default-features = false, features = ["deflate-flate2"] }
+sha1 = "0.11"
+hex = "0.4"
+quick-xml = "0.39"
+
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
