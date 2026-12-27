@@ -26,8 +26,10 @@ fn part(s: &str) -> bool {
 }
 pub fn package(s: &str) -> bool {
     let parts: Vec<_> = s.split(';').collect();
-    matches!(parts.as_slice(), ["platform-tools"] | ["emulator"])
-        || matches!(parts.as_slice(),["system-images",api,tag,abi] if api.strip_prefix("android-").is_some_and(|n|n.parse::<u8>().is_ok())&&part(tag)&&part(abi))
+    matches!(
+        parts.as_slice(),
+        ["platform-tools"] | ["emulator"] | ["cmdline-tools", "latest"]
+    ) || matches!(parts.as_slice(),["system-images",api,tag,abi] if api.strip_prefix("android-").is_some_and(|n|n.parse::<u8>().is_ok())&&part(tag)&&part(abi))
 }
 impl AppState {
     pub fn emit_progress(
@@ -386,18 +388,16 @@ impl AppState {
                     Some(75),
                     &format!("Port {}", d.port),
                 );
-                // Always suppress the stock Google Qt emulator window (-no-window);
-                // Soalth renders its own detached custom hardware Display window when !headless.
-                if let Err(e) = self.emulator_store.spawn(
-                    &sdk,
-                    &d,
-                    &dir,
-                    SpawnOptions {
-                        headless: true,
-                        cold_boot,
-                        writable_system,
-                    },
-                ) {
+                // Launch with `-qt-hide-window` + `-gpu host` + `-grpc` when interactive (!headless)
+                // so Android renders on the Host GPU at 60 FPS while hiding Google's stock Qt window.
+                // Automatically falls back to `-no-window` if an older emulator or GPU driver rejects it.
+                let primary_opts = SpawnOptions {
+                    headless,
+                    hide_qt_window: !headless,
+                    cold_boot,
+                    writable_system,
+                };
+                if let Err(e) = self.emulator_store.spawn(&sdk, &d, &dir, primary_opts) {
                     d.reset();
                     d.status = "failed".into();
                     s.update(&d)?;
@@ -407,12 +407,33 @@ impl AppState {
                     .emulator_store
                     .check_immediate_crash(&d.id, d.port, &dir)
                 {
-                    lib::clean_stale_locks(&dir);
-                    d.reset();
-                    d.status = "failed".into();
-                    s.update(&d)?;
-                    self.emit_devices_changed();
-                    return Err(format!("Emulator failed to start: {reason}"));
+                    let mut final_reason = Some(reason);
+                    if primary_opts.hide_qt_window {
+                        lib::clean_stale_locks(&dir);
+                        let fallback_opts = SpawnOptions {
+                            headless: true,
+                            hide_qt_window: false,
+                            cold_boot,
+                            writable_system,
+                        };
+                        if self
+                            .emulator_store
+                            .spawn(&sdk, &d, &dir, fallback_opts)
+                            .is_ok()
+                        {
+                            final_reason = self
+                                .emulator_store
+                                .check_immediate_crash(&d.id, d.port, &dir);
+                        }
+                    }
+                    if let Some(err_reason) = final_reason {
+                        lib::clean_stale_locks(&dir);
+                        d.reset();
+                        d.status = "failed".into();
+                        s.update(&d)?;
+                        self.emit_devices_changed();
+                        return Err(format!("Emulator failed to start: {err_reason}"));
+                    }
                 }
                 if !headless {
                     if let Ok(guard) = self.app_handle.lock() {
@@ -512,12 +533,10 @@ impl AppState {
             _ => Err("Unknown operation".into()),
         }
     }
-    /// Cleanly stop all running emulators, active screen recordings, API server, and display windows
-    /// before Soalth exits. Safe to call multiple times (idempotent via `begin_shutdown`).
-    pub fn shutdown_all(&self, app: Option<&tauri::AppHandle>) {
-        if self.emulator_store.begin_shutdown() {
-            return;
-        }
+    /// Cleanly stop all running emulators, active screen recordings, API server, display streams,
+    /// and display windows WITHOUT marking Soalth as shutting down (used by Delete All Data so
+    /// the user can keep creating/starting new devices right away without restarting Soalth).
+    pub fn stop_all_active(&self, app: Option<&tauri::AppHandle>, reason: &str) {
         lib::CANCEL.fetch_add(1, Ordering::Relaxed);
         crate::display_stream::close_all_sessions();
         let _ = crate::api_server::stop_api_server();
@@ -563,7 +582,7 @@ impl AppState {
                     d.reset();
                     let _ = self.device_store.update(&d);
                     self.device_store
-                        .event(&format!("{} • stopped (app exit)", d.id));
+                        .event(&format!("{} • stopped ({reason})", d.id));
                 });
             }
         });
@@ -575,6 +594,15 @@ impl AppState {
                 let _ = tracked.child.wait();
             }
         }
+    }
+
+    /// Cleanly stop all running emulators, active screen recordings, API server, and display windows
+    /// before Soalth exits. Safe to call multiple times (idempotent via `begin_shutdown`).
+    pub fn shutdown_all(&self, app: Option<&tauri::AppHandle>) {
+        if self.emulator_store.begin_shutdown() {
+            return;
+        }
+        self.stop_all_active(app, "app exit");
     }
 
     /// Reconcile any leftover `port != 0` devices after an unexpected crash or hard kill.

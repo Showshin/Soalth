@@ -84,17 +84,39 @@ async fn install_system_image_cmd(
     config: tauri::State<'_, Arc<Mutex<Config>>>,
     package: String,
 ) -> Result<(), String> {
-    let sdk_path = PathBuf::from(
-        config
-            .lock()
-            .map_err(error)?
-            .sdk_path
-            .as_ref()
-            .ok_or("SDK not configured")?,
-    );
-    sdk::check_sdk_tools(&sdk_path)?;
     if !service::package(&package) {
         return Err("Invalid package".into());
+    }
+    let is_core_tool = matches!(
+        package.as_str(),
+        "cmdline-tools;latest" | "platform-tools" | "emulator"
+    );
+    let sdk_path = {
+        let mut cfg = config.lock().map_err(error)?;
+        if let Some(ref p) = cfg.sdk_path {
+            if !p.trim().is_empty() {
+                PathBuf::from(p)
+            } else if is_core_tool {
+                let def = sdk::default_sdk_dir()
+                    .ok_or("Could not determine default Android SDK location")?;
+                cfg.sdk_path = Some(def.to_string_lossy().to_string());
+                config::save(&paths::config_file(), &cfg)?;
+                def
+            } else {
+                return Err("SDK not configured".into());
+            }
+        } else if is_core_tool {
+            let def =
+                sdk::default_sdk_dir().ok_or("Could not determine default Android SDK location")?;
+            cfg.sdk_path = Some(def.to_string_lossy().to_string());
+            config::save(&paths::config_file(), &cfg)?;
+            def
+        } else {
+            return Err("SDK not configured".into());
+        }
+    };
+    if !is_core_tool {
+        sdk::check_sdk_tools(&sdk_path)?;
     }
     tauri::async_runtime::spawn_blocking(move || {
         sdk::install_system_image(&app, &sdk_path, &package)
@@ -224,7 +246,13 @@ fn enable_proxy(
 // ── Profiles ──
 #[tauri::command]
 fn list_profiles() -> Vec<FingerprintProfile> {
-    fingerprint::list_profiles(&paths::profiles_dir())
+    let dir = paths::profiles_dir();
+    let list = fingerprint::list_profiles(&dir);
+    if list.is_empty() {
+        paths::ensure_default_profiles();
+        return fingerprint::list_profiles(&dir);
+    }
+    list
 }
 
 #[tauri::command]

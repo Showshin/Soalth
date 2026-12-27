@@ -1,8 +1,16 @@
 import { notify, studio } from "../workspace";
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import { open, confirm } from "@tauri-apps/plugin-dialog";
-import { X, Check, FolderOpen, Trash2, AlertTriangle } from "lucide-react";
+import {
+  X,
+  Check,
+  FolderOpen,
+  Trash2,
+  AlertTriangle,
+  Download,
+} from "lucide-react";
 
 interface Config {
   sdk_path: string | null;
@@ -15,11 +23,10 @@ interface Config {
   default_tag: string;
 }
 
-interface UninstallPlan {
+interface DataCleanupPlan {
   platform: "windows" | "macos" | "linux";
   runningDevices: number;
   androidStudioDetected: boolean;
-  msiProductCode: string | null;
   items: {
     devices: {
       exists: boolean;
@@ -45,24 +52,17 @@ interface UninstallPlan {
       bytes: number;
       sharedWarning: boolean;
     };
-    appUninstall: {
-      available: boolean;
-      method: string;
-      detail: string;
-    };
   };
 }
 
-interface UninstallResult {
+interface DataCleanupResult {
   removed: string[];
   warnings: string[];
-  launchedUninstaller: boolean;
-  nextStep: string;
-  exiting: boolean;
 }
 
 interface Props {
   onClose: () => void;
+  onChanged?: () => void;
 }
 
 const API_LEVELS = [
@@ -96,26 +96,32 @@ function formatBytes(bytes: number): string {
   return `${value >= 100 || idx === 0 ? value.toFixed(0) : value.toFixed(2)} ${units[idx]}`;
 }
 
-export default function SettingsPanel({ onClose }: Props) {
+export default function SettingsPanel({ onClose, onChanged }: Props) {
   const [config, setConfig] = useState<Config | null>(null);
   const [saving, setSaving] = useState(false);
   const [saved, setSaved] = useState(false);
   const [error, setError] = useState("");
 
-  // Clean Uninstall modal state
-  const [uninstallOpen, setUninstallOpen] = useState(false);
+  // 1-click SDK install state inside Settings
+  const [sdkInstalling, setSdkInstalling] = useState(false);
+  const [sdkInstallLine, setSdkInstallLine] = useState("");
+  const [sdkInstallPct, setSdkInstallPct] = useState<number | null>(null);
+
+  // Delete All Data modal state
+  const [deleteOpen, setDeleteOpen] = useState(false);
   const [planLoading, setPlanLoading] = useState(false);
-  const [plan, setPlan] = useState<UninstallPlan | null>(null);
+  const [plan, setPlan] = useState<DataCleanupPlan | null>(null);
   const [planError, setPlanError] = useState("");
-  const [cleaning, setCleaning] = useState(false);
-  const [cleanResult, setCleanResult] = useState<UninstallResult | null>(null);
+  const [deleting, setDeleting] = useState(false);
+  const [deleteResult, setDeleteResult] = useState<DataCleanupResult | null>(
+    null,
+  );
 
   const [optStop, setOptStop] = useState(true);
   const [optDevices, setOptDevices] = useState(true);
   const [optAppData, setOptAppData] = useState(true);
   const [optImages, setOptImages] = useState(true);
   const [optSdk, setOptSdk] = useState(true);
-  const [optApp, setOptApp] = useState(true);
 
   useEffect(() => {
     invoke<Config>("get_config")
@@ -123,22 +129,21 @@ export default function SettingsPanel({ onClose }: Props) {
       .catch((e) => setError(String(e)));
   }, []);
 
-  const applyPlanDefaults = (p: UninstallPlan) => {
+  const applyPlanDefaults = (p: DataCleanupPlan) => {
     setOptStop(true);
     setOptDevices(true);
     setOptAppData(true);
     setOptImages(p.items.systemImages.exists);
     setOptSdk(p.items.androidSdk.exists && !p.androidStudioDetected);
-    setOptApp(p.items.appUninstall.available);
   };
 
-  const openUninstallModal = async () => {
-    setUninstallOpen(true);
+  const openDeleteModal = async () => {
+    setDeleteOpen(true);
     setPlanLoading(true);
     setPlanError("");
-    setCleanResult(null);
+    setDeleteResult(null);
     try {
-      const p = await studio<UninstallPlan>("uninstall_plan");
+      const p = await studio<DataCleanupPlan>("uninstall_plan");
       setPlan(p);
       applyPlanDefaults(p);
     } catch (e) {
@@ -155,7 +160,6 @@ export default function SettingsPanel({ onClose }: Props) {
     setOptAppData(true);
     setOptImages(plan.items.systemImages.exists);
     setOptSdk(plan.items.androidSdk.exists);
-    setOptApp(plan.items.appUninstall.available);
   };
 
   const estimatedBytes = plan
@@ -169,50 +173,103 @@ export default function SettingsPanel({ onClose }: Props) {
     : 0;
 
   const nothingSelected =
-    !optStop && !optDevices && !optAppData && !optImages && !optSdk && !optApp;
+    !optStop && !optDevices && !optAppData && !optImages && !optSdk;
 
-  const handleRunUninstall = async () => {
-    if (!plan || cleaning || nothingSelected) return;
+  const handleRunDeleteData = async () => {
+    if (!plan || deleting || nothingSelected) return;
     const summaryParts: string[] = [];
     if (optDevices) summaryParts.push("Soalth virtual devices");
-    if (optAppData) summaryParts.push("Soalth settings & cache");
+    if (optAppData) summaryParts.push("Soalth settings, profiles & cache");
     if (optSdk) summaryParts.push("the entire Android SDK");
     else if (optImages) summaryParts.push("cached Android system images");
-    if (optApp) summaryParts.push("the Soalth application");
 
+    const sizeNote =
+      estimatedBytes > 0 ? ` (${formatBytes(estimatedBytes)})` : "";
     const promptText =
       summaryParts.length > 0
-        ? `Permanently remove ${summaryParts.join(", ")}? This cannot be undone.`
+        ? `Are you sure you want to permanently delete ${summaryParts.join(", ")}${sizeNote}?\n\nThis action cannot be undone.`
         : "Stop all running emulators and ADB?";
 
     if (!(await confirm(promptText))) return;
 
-    setCleaning(true);
+    setDeleting(true);
     setPlanError("");
     try {
-      const res = await studio<UninstallResult>("clean_uninstall", "", {
+      const res = await studio<DataCleanupResult>("clean_uninstall", "", {
         stopEmulators: optStop,
         removeDevices: optDevices,
         removeAppData: optAppData,
         removeSystemImages: optImages || optSdk,
         removeAndroidSdk: optSdk,
-        uninstallApp: optApp,
       });
-      setCleanResult(res);
-      if (res.launchedUninstaller) {
-        notify("Windows Installer opened to finish uninstall", "success");
-      } else {
-        notify("Cleanup completed", "success");
-      }
-      if (!res.exiting) {
-        studio<UninstallPlan>("uninstall_plan")
-          .then(setPlan)
-          .catch(() => {});
-      }
+      setDeleteResult(res);
+      notify("Selected data deleted", "success");
+      onChanged?.();
+      invoke<Config>("get_config")
+        .then(setConfig)
+        .catch(() => {});
+      studio<DataCleanupPlan>("uninstall_plan")
+        .then(setPlan)
+        .catch(() => {});
     } catch (e) {
       setPlanError(String(e));
     } finally {
-      setCleaning(false);
+      setDeleting(false);
+    }
+  };
+
+  const handleInstallSdk = async () => {
+    if (!config || sdkInstalling) return;
+    const targetPath = config.sdk_path?.trim() || "";
+    const destLabel = targetPath || "the default Android SDK folder";
+    if (
+      !(await confirm(
+        `Download and install Android SDK (command-line tools, platform-tools, emulator) to ${destLabel} and accept the Android SDK license terms?`,
+      ))
+    ) {
+      return;
+    }
+
+    let unlisten: UnlistenFn | null = null;
+    if (
+      "__TAURI_INTERNALS__" in window &&
+      "transformCallback" in (window as any).__TAURI_INTERNALS__
+    ) {
+      unlisten = await listen<{ package: string; line: string }>(
+        "download-progress",
+        (ev) => {
+          const m = ev.payload.line.match(/(\d+)%/);
+          if (m) setSdkInstallPct(parseInt(m[1], 10));
+          setSdkInstallLine(ev.payload.line);
+        },
+      );
+    }
+
+    setSdkInstalling(true);
+    setSdkInstallLine("Installing Android SDK…");
+    setSdkInstallPct(null);
+    setError("");
+    try {
+      const res = await studio<{ sdkPath?: string; installed?: string[] }>(
+        "install_sdk",
+        "",
+        targetPath ? { path: targetPath } : {},
+      );
+      if (res?.sdkPath) {
+        setConfig((prev) =>
+          prev ? { ...prev, sdk_path: res.sdkPath || prev.sdk_path } : prev,
+        );
+      }
+      notify("Android SDK installed", "success");
+      onChanged?.();
+    } catch (e) {
+      setError(String(e));
+      notify(String(e), "error");
+    } finally {
+      unlisten?.();
+      setSdkInstalling(false);
+      setSdkInstallLine("");
+      setSdkInstallPct(null);
     }
   };
 
@@ -233,6 +290,7 @@ export default function SettingsPanel({ onClose }: Props) {
       });
       setSaved(true);
       notify("Settings saved", "success");
+      onChanged?.();
       setTimeout(() => setSaved(false), 2000);
     } catch (e) {
       setError(String(e));
@@ -259,7 +317,9 @@ export default function SettingsPanel({ onClose }: Props) {
     <div
       className="settings-overlay"
       onClick={(e) => {
-        if (e.target === e.currentTarget && !cleaning) onClose();
+        if (e.target === e.currentTarget && !deleting && !sdkInstalling) {
+          onClose();
+        }
       }}
     >
       <div className="settings-panel">
@@ -268,6 +328,7 @@ export default function SettingsPanel({ onClose }: Props) {
           <button
             className="settings-close-btn"
             onClick={onClose}
+            disabled={deleting || sdkInstalling}
             aria-label="Close settings"
           >
             <X />
@@ -297,18 +358,65 @@ export default function SettingsPanel({ onClose }: Props) {
                           sdk_path: e.target.value || null,
                         })
                       }
+                      disabled={sdkInstalling}
                       placeholder="Auto-detected (ANDROID_HOME)"
                     />
                     <button
+                      type="button"
                       className="btn-secondary"
                       onClick={handleBrowseSdk}
+                      disabled={sdkInstalling}
                     >
                       <FolderOpen /> {"Browse"}
                     </button>
                   </div>
-                  <span className="settings-hint">
-                    {"Leave empty for auto-detection"}
-                  </span>
+                  <div className="settings-sdk-actions">
+                    <button
+                      type="button"
+                      className="btn-primary btn-sm"
+                      onClick={handleInstallSdk}
+                      disabled={sdkInstalling}
+                    >
+                      <Download size={13} />{" "}
+                      {sdkInstalling ? "Installing…" : "Install SDK"}
+                    </button>
+                    <span className="settings-hint">
+                      {
+                        "Auto-downloads CLI tools, ADB & emulator into the folder above (or default SDK path)."
+                      }
+                    </span>
+                  </div>
+                  {sdkInstalling && (
+                    <div className="settings-sdk-progress">
+                      <div className="op-banner-row">
+                        <span className="op-banner-stage">
+                          <span className="spinner" /> {sdkInstallLine}
+                        </span>
+                        <span className="op-banner-meta">
+                          {sdkInstallPct !== null ? `${sdkInstallPct}%` : ""}
+                        </span>
+                      </div>
+                      <div className="progress-track">
+                        <div
+                          className={`progress-fill ${sdkInstallPct === null ? "indeterminate" : ""}`}
+                          style={
+                            sdkInstallPct !== null
+                              ? { width: `${sdkInstallPct}%` }
+                              : undefined
+                          }
+                        />
+                      </div>
+                      <div>
+                        <button
+                          type="button"
+                          className="btn-secondary btn-sm"
+                          onClick={() => studio("cancel")}
+                        >
+                          Cancel
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               </div>
 
@@ -436,18 +544,19 @@ export default function SettingsPanel({ onClose }: Props) {
               </div>
 
               <div className="settings-group settings-danger-group">
-                <div className="settings-group-title">Uninstall & Clean Up</div>
+                <div className="settings-group-title">Delete All Data</div>
                 <p className="settings-hint">
-                  Remove Soalth, virtual devices, cached system images,
-                  registry entries, and optionally the Android SDK.
+                  Permanently delete Soalth virtual devices, settings, cache,
+                  cached system images, and optionally the Android SDK.
                 </p>
                 <button
                   type="button"
                   className="btn-secondary settings-uninstall-trigger"
-                  onClick={openUninstallModal}
+                  onClick={openDeleteModal}
+                  disabled={sdkInstalling}
                 >
                   <Trash2 size={13} />
-                  Uninstall & Clean Up…
+                  Delete All Data
                 </button>
               </div>
             </>
@@ -465,19 +574,19 @@ export default function SettingsPanel({ onClose }: Props) {
           <button
             className="btn-primary"
             onClick={handleSave}
-            disabled={saving || !config}
+            disabled={saving || !config || sdkInstalling}
           >
             {saving ? "Saving…" : "Save Settings"}
           </button>
         </div>
       </div>
 
-      {uninstallOpen && (
+      {deleteOpen && (
         <div
           className="uninstall-backdrop"
           onClick={(e) => {
-            if (e.target === e.currentTarget && !cleaning) {
-              setUninstallOpen(false);
+            if (e.target === e.currentTarget && !deleting) {
+              setDeleteOpen(false);
             }
           }}
         >
@@ -485,16 +594,16 @@ export default function SettingsPanel({ onClose }: Props) {
             className="modal uninstall-modal"
             role="dialog"
             aria-modal="true"
-            aria-label="Uninstall & Clean Up"
+            aria-label="Delete All Data"
           >
             <div className="modal-header">
-              <h2>Uninstall & Clean Up</h2>
+              <h2>Delete All Data</h2>
               <button
                 type="button"
                 className="settings-close-btn"
-                onClick={() => !cleaning && setUninstallOpen(false)}
-                disabled={cleaning}
-                aria-label="Close uninstall dialog"
+                onClick={() => !deleting && setDeleteOpen(false)}
+                disabled={deleting}
+                aria-label="Close delete data dialog"
               >
                 <X />
               </button>
@@ -507,27 +616,20 @@ export default function SettingsPanel({ onClose }: Props) {
                 </div>
               ) : planError ? (
                 <div className="error-msg">{planError}</div>
-              ) : cleanResult ? (
+              ) : deleteResult ? (
                 <div className="uninstall-result">
                   <div className="uninstall-result-title">
                     <Check size={15} />
-                    {cleanResult.exiting
-                      ? "Cleanup complete — handing off to OS uninstaller"
-                      : "Selected items cleaned up"}
+                    Selected data deleted
                   </div>
                   <ul className="uninstall-result-list">
-                    {cleanResult.removed.map((line, i) => (
+                    {deleteResult.removed.map((line, i) => (
                       <li key={i}>{line}</li>
                     ))}
                   </ul>
-                  {cleanResult.nextStep && (
-                    <div className="uninstall-next-step">
-                      {cleanResult.nextStep}
-                    </div>
-                  )}
-                  {cleanResult.warnings.length > 0 && (
+                  {deleteResult.warnings.length > 0 && (
                     <div className="uninstall-warnings">
-                      {cleanResult.warnings.map((w, i) => (
+                      {deleteResult.warnings.map((w, i) => (
                         <div key={i}>{w}</div>
                       ))}
                     </div>
@@ -545,7 +647,7 @@ export default function SettingsPanel({ onClose }: Props) {
                         type="button"
                         className="btn-ghost btn-sm"
                         onClick={handleSelectAll}
-                        disabled={cleaning}
+                        disabled={deleting}
                       >
                         Select all
                       </button>
@@ -553,7 +655,7 @@ export default function SettingsPanel({ onClose }: Props) {
                         type="button"
                         className="btn-ghost btn-sm"
                         onClick={() => applyPlanDefaults(plan)}
-                        disabled={cleaning}
+                        disabled={deleting}
                       >
                         Defaults
                       </button>
@@ -566,7 +668,7 @@ export default function SettingsPanel({ onClose }: Props) {
                         type="checkbox"
                         checked={optStop}
                         onChange={(e) => setOptStop(e.target.checked)}
-                        disabled={cleaning}
+                        disabled={deleting}
                       />
                       <div className="uninstall-item-body">
                         <div className="uninstall-item-head">
@@ -589,7 +691,7 @@ export default function SettingsPanel({ onClose }: Props) {
                         type="checkbox"
                         checked={optDevices}
                         onChange={(e) => setOptDevices(e.target.checked)}
-                        disabled={cleaning}
+                        disabled={deleting}
                       />
                       <div className="uninstall-item-body">
                         <div className="uninstall-item-head">
@@ -616,7 +718,7 @@ export default function SettingsPanel({ onClose }: Props) {
                         type="checkbox"
                         checked={optAppData}
                         onChange={(e) => setOptAppData(e.target.checked)}
-                        disabled={cleaning}
+                        disabled={deleting}
                       />
                       <div className="uninstall-item-body">
                         <div className="uninstall-item-head">
@@ -643,7 +745,7 @@ export default function SettingsPanel({ onClose }: Props) {
                         checked={optSdk || optImages}
                         onChange={(e) => setOptImages(e.target.checked)}
                         disabled={
-                          cleaning || optSdk || !plan.items.systemImages.exists
+                          deleting || optSdk || !plan.items.systemImages.exists
                         }
                       />
                       <div className="uninstall-item-body">
@@ -682,7 +784,7 @@ export default function SettingsPanel({ onClose }: Props) {
                             setOptImages(true);
                           }
                         }}
-                        disabled={cleaning || !plan.items.androidSdk.exists}
+                        disabled={deleting || !plan.items.androidSdk.exists}
                       />
                       <div className="uninstall-item-body">
                         <div className="uninstall-item-head">
@@ -710,32 +812,6 @@ export default function SettingsPanel({ onClose }: Props) {
                         )}
                       </div>
                     </label>
-
-                    <label
-                      className={`uninstall-item ${!plan.items.appUninstall.available ? "muted" : ""}`}
-                    >
-                      <input
-                        type="checkbox"
-                        checked={optApp}
-                        onChange={(e) => setOptApp(e.target.checked)}
-                        disabled={
-                          cleaning || !plan.items.appUninstall.available
-                        }
-                      />
-                      <div className="uninstall-item-body">
-                        <div className="uninstall-item-head">
-                          <span>Uninstall Soalth app & Registry</span>
-                          <span className="uninstall-meta-pill">
-                            {plan.platform === "windows"
-                              ? "msiexec"
-                              : plan.platform}
-                          </span>
-                        </div>
-                        <div className="uninstall-item-desc">
-                          {plan.items.appUninstall.detail}
-                        </div>
-                      </div>
-                    </label>
                   </div>
                 </>
               ) : null}
@@ -745,26 +821,24 @@ export default function SettingsPanel({ onClose }: Props) {
               <button
                 type="button"
                 className="btn-secondary"
-                onClick={() => setUninstallOpen(false)}
-                disabled={cleaning}
+                onClick={() => setDeleteOpen(false)}
+                disabled={deleting}
               >
-                {cleanResult ? "Close" : "Cancel"}
+                {deleteResult ? "Close" : "Cancel"}
               </button>
-              {!cleanResult && (
+              {!deleteResult && (
                 <button
                   type="button"
                   className="btn-danger"
-                  onClick={handleRunUninstall}
-                  disabled={cleaning || planLoading || !plan || nothingSelected}
+                  onClick={handleRunDeleteData}
+                  disabled={deleting || planLoading || !plan || nothingSelected}
                 >
-                  {cleaning ? (
+                  {deleting ? (
                     <>
-                      <span className="spinner" /> Cleaning…
+                      <span className="spinner" /> Deleting…
                     </>
-                  ) : optApp ? (
-                    "Clean Up & Uninstall"
                   ) : (
-                    "Clean Up Selected"
+                    "Delete All Data"
                   )}
                 </button>
               )}

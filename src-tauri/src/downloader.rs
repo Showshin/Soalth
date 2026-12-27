@@ -956,6 +956,18 @@ where
         if let Some(parent) = target.parent() {
             fs::create_dir_all(parent).map_err(error)?;
         }
+        #[cfg(unix)]
+        {
+            if let Some(mode) = entry.unix_mode() {
+                if (mode & 0o170000) == 0o120000 {
+                    let mut link_target = String::new();
+                    entry.read_to_string(&mut link_target).map_err(error)?;
+                    let _ = fs::remove_file(&target);
+                    std::os::unix::fs::symlink(link_target.trim(), &target).map_err(error)?;
+                    continue;
+                }
+            }
+        }
         let out_file = File::create(&target).map_err(error)?;
         let mut writer = BufWriter::with_capacity(IO_BUF_BYTES, out_file);
         loop {
@@ -972,6 +984,16 @@ where
             }
         }
         writer.flush().map_err(error)?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            if let Some(mode) = entry.unix_mode() {
+                let perms = mode & 0o777;
+                if perms != 0 {
+                    let _ = fs::set_permissions(&target, fs::Permissions::from_mode(perms));
+                }
+            }
+        }
     }
 
     on_progress(total_den, total_den);
@@ -1313,4 +1335,516 @@ pub fn install_system_image_fast(
     );
 
     Ok(true)
+}
+
+// ── Native 8-Thread Android SDK Core Installer (cmdline-tools, platform-tools, emulator) ──
+
+const SDK_REPO_XML_URL: &str = "https://dl.google.com/android/repository/repository2-3.xml";
+
+#[derive(Debug, Clone)]
+pub struct SdkToolInfo {
+    pub path: String,
+    pub display_name: String,
+    pub revision: (u32, u32, u32),
+    pub archive_url: String,
+    pub size: u64,
+    pub sha1: Option<String>,
+}
+
+fn host_arch_tag() -> &'static str {
+    if cfg!(target_arch = "aarch64") {
+        "aarch64"
+    } else {
+        "x64"
+    }
+}
+
+/// Parse Google's official `repository2-3.xml` and pick the latest stable (`channel-0`)
+/// archive for a core SDK tool (`cmdline-tools;latest`, `platform-tools`, or `emulator`)
+/// matching `(target_os, target_arch)`.
+pub fn parse_sdk_repo_xml(
+    xml: &str,
+    xml_url: &str,
+    target_os: &str,
+    target_arch: &str,
+    package_path: &str,
+) -> Option<SdkToolInfo> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+
+    let mut best: Option<SdkToolInfo> = None;
+    let mut in_pkg = false;
+    let mut cur_path = String::new();
+    let mut cur_display = String::new();
+    let mut cur_channel = String::new();
+    let mut rev_major = 0u32;
+    let mut rev_minor = 0u32;
+    let mut rev_micro = 0u32;
+
+    let mut in_archive = false;
+    let mut cur_host_os = String::new();
+    let mut cur_host_arch = String::new();
+    let mut cur_url = String::new();
+    let mut cur_size = 0u64;
+    let mut cur_sha1: Option<String> = None;
+    let mut best_archive: Option<(String, u64, Option<String>, u8)> = None;
+
+    let mut tag_stack: Vec<String> = Vec::new();
+    let mut buf = Vec::with_capacity(4096);
+
+    loop {
+        match reader.read_event_into(&mut buf) {
+            Ok(Event::Start(ref e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if name == "remotePackage" {
+                    let mut p = String::new();
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"path" {
+                            p = String::from_utf8_lossy(&attr.value).into_owned();
+                        }
+                    }
+                    if p == package_path {
+                        in_pkg = true;
+                        cur_path = p;
+                        cur_display.clear();
+                        cur_channel.clear();
+                        rev_major = 0;
+                        rev_minor = 0;
+                        rev_micro = 0;
+                        best_archive = None;
+                    }
+                } else if in_pkg && name == "channelRef" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"ref" {
+                            cur_channel = String::from_utf8_lossy(&attr.value).into_owned();
+                        }
+                    }
+                } else if in_pkg && name == "archive" {
+                    in_archive = true;
+                    cur_host_os.clear();
+                    cur_host_arch.clear();
+                    cur_url.clear();
+                    cur_size = 0;
+                    cur_sha1 = None;
+                }
+                tag_stack.push(name);
+            }
+            Ok(Event::Empty(ref e)) => {
+                if in_pkg && e.local_name().as_ref() == b"channelRef" {
+                    for attr in e.attributes().flatten() {
+                        if attr.key.local_name().as_ref() == b"ref" {
+                            cur_channel = String::from_utf8_lossy(&attr.value).into_owned();
+                        }
+                    }
+                }
+            }
+            Ok(Event::Text(ref e)) if in_pkg => {
+                let text = e.decode().map(|c| c.into_owned()).unwrap_or_default();
+                let cur_tag = tag_stack.last().map(String::as_str).unwrap_or("");
+                let parent_tag = tag_stack
+                    .len()
+                    .checked_sub(2)
+                    .and_then(|i| tag_stack.get(i))
+                    .map(String::as_str)
+                    .unwrap_or("");
+
+                if in_archive {
+                    match cur_tag {
+                        "host-os" => cur_host_os = text,
+                        "host-arch" => cur_host_arch = text,
+                        "url" if parent_tag == "complete" => cur_url = text,
+                        "size" if parent_tag == "complete" => {
+                            cur_size = text.parse().unwrap_or(0);
+                        }
+                        "checksum" if parent_tag == "complete" && !text.is_empty() => {
+                            cur_sha1 = Some(text.to_lowercase());
+                        }
+                        _ => {}
+                    }
+                } else {
+                    match cur_tag {
+                        "display-name" => cur_display = text,
+                        "major" if parent_tag == "revision" => {
+                            rev_major = text.parse().unwrap_or(0);
+                        }
+                        "minor" if parent_tag == "revision" => {
+                            rev_minor = text.parse().unwrap_or(0);
+                        }
+                        "micro" if parent_tag == "revision" => {
+                            rev_micro = text.parse().unwrap_or(0);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Ok(Event::End(ref e)) => {
+                let name = String::from_utf8_lossy(e.local_name().as_ref()).into_owned();
+                if in_pkg && name == "archive" && in_archive {
+                    in_archive = false;
+                    let os_ok = cur_host_os.is_empty() || cur_host_os == target_os;
+                    // Exact arch match scores 2, arch-agnostic scores 1, mismatched arch rejected.
+                    let arch_score = if cur_host_arch == target_arch {
+                        2u8
+                    } else if cur_host_arch.is_empty() {
+                        1u8
+                    } else {
+                        0u8
+                    };
+                    if os_ok && arch_score > 0 && !cur_url.is_empty() {
+                        let better = best_archive
+                            .as_ref()
+                            .is_none_or(|(_, _, _, prev_s)| arch_score > *prev_s);
+                        if better {
+                            best_archive = Some((
+                                resolve_url(xml_url, &cur_url),
+                                cur_size,
+                                cur_sha1.clone(),
+                                arch_score,
+                            ));
+                        }
+                    }
+                } else if in_pkg && name == "remotePackage" {
+                    in_pkg = false;
+                    if cur_channel.is_empty() || cur_channel == "channel-0" {
+                        if let Some((archive_url, size, sha1, _)) = best_archive.take() {
+                            let rev = (rev_major, rev_minor, rev_micro);
+                            let better = best.as_ref().is_none_or(|prev| rev > prev.revision);
+                            if better {
+                                best = Some(SdkToolInfo {
+                                    path: cur_path.clone(),
+                                    display_name: if cur_display.is_empty() {
+                                        cur_path.clone()
+                                    } else {
+                                        cur_display.clone()
+                                    },
+                                    revision: rev,
+                                    archive_url,
+                                    size,
+                                    sha1,
+                                });
+                            }
+                        }
+                    }
+                }
+                tag_stack.pop();
+            }
+            Ok(Event::Eof) => break,
+            Err(_) => break,
+            _ => {}
+        }
+        buf.clear();
+    }
+
+    best
+}
+
+fn write_sdk_tool_package_xml(dir: &Path, info: &SdkToolInfo) -> Result<(), String> {
+    let xml = format!(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>\n\
+<ns2:repository xmlns:ns2=\"http://schemas.android.com/repository/android/common/02\" xmlns:ns3=\"http://schemas.android.com/repository/android/generic/02\">\n\
+  <localPackage path=\"{path}\" obsolete=\"false\">\n\
+    <type-details xmlns:xsi=\"http://www.w3.org/2001/XMLSchema-instance\" xsi:type=\"ns3:genericDetailsType\"/>\n\
+    <revision><major>{maj}</major><minor>{min}</minor><micro>{mic}</micro></revision>\n\
+    <display-name>{display}</display-name>\n\
+  </localPackage>\n\
+</ns2:repository>\n",
+        path = info.path,
+        maj = info.revision.0,
+        min = info.revision.1,
+        mic = info.revision.2,
+        display = info
+            .display_name
+            .replace('&', "&amp;")
+            .replace('<', "&lt;")
+            .replace('>', "&gt;"),
+    );
+    fs::write(dir.join("package.xml"), xml).map_err(error)
+}
+
+/// Download and install a core Android SDK tool (`cmdline-tools;latest`, `platform-tools`,
+/// or `emulator`) directly from Google's official `repository2-3.xml` using 8 parallel
+/// streams, SHA-1 verification, and pure-Rust ZIP extraction (zero Java required).
+pub fn install_sdk_tool_fast(
+    app: &tauri::AppHandle,
+    sdk_path: &Path,
+    package: &str,
+) -> Result<bool, String> {
+    let target_dir = match package {
+        "cmdline-tools;latest" => sdk_path.join("cmdline-tools").join("latest"),
+        "platform-tools" => sdk_path.join("platform-tools"),
+        "emulator" => sdk_path.join("emulator"),
+        _ => return Ok(false),
+    };
+
+    let ticket = library::CANCEL.load(Ordering::Relaxed);
+    emit_progress(
+        app,
+        package,
+        "resolving",
+        0,
+        0,
+        0,
+        0,
+        NUM_CONNECTIONS,
+        &format!("Resolving {package} from Google Android SDK repository…"),
+    );
+
+    let xml: String = run_async(async {
+        let client = build_meta_client()?;
+        let resp = client
+            .get(SDK_REPO_XML_URL)
+            .send()
+            .await
+            .map_err(|e| format!("Failed to reach Google Android SDK repository: {e}"))?;
+        if !resp.status().is_success() {
+            return Err(format!(
+                "Google Android SDK repository returned HTTP {}",
+                resp.status()
+            ));
+        }
+        resp.text()
+            .await
+            .map_err(|e| format!("Failed to read SDK repository manifest: {e}"))
+    })?;
+    let Some(info) = parse_sdk_repo_xml(
+        &xml,
+        SDK_REPO_XML_URL,
+        host_os_tag(),
+        host_arch_tag(),
+        package,
+    ) else {
+        return Ok(false);
+    };
+
+    library::check(ticket)?;
+    fs::create_dir_all(sdk_path).map_err(error)?;
+
+    let dl_dir = sdk_path.join(".soalth-dl");
+    fs::create_dir_all(&dl_dir).map_err(error)?;
+
+    let required_space = info.size.saturating_mul(3).saturating_add(256 << 20);
+    if let Ok(free) = fs2::available_space(&dl_dir) {
+        if free < required_space {
+            return Err(format!(
+                "Insufficient disk space on SDK drive (need ~{}, available {})",
+                format_mb(required_space),
+                format_mb(free)
+            ));
+        }
+    }
+
+    let filename = info
+        .archive_url
+        .rsplit('/')
+        .next()
+        .unwrap_or("sdk-tool.zip");
+    let part_path = dl_dir.join(format!("{}-{}.part", filename, std::process::id()));
+
+    struct TempGuard(PathBuf);
+    impl Drop for TempGuard {
+        fn drop(&mut self) {
+            let _ = fs::remove_file(&self.0);
+        }
+    }
+    let _part_guard = TempGuard(part_path.clone());
+
+    emit_progress(
+        app,
+        package,
+        "downloading",
+        1,
+        0,
+        info.size,
+        0,
+        NUM_CONNECTIONS,
+        &format!(
+            "Downloading {package} ({}) via {NUM_CONNECTIONS} threads…",
+            format_mb(info.size)
+        ),
+    );
+
+    let app_dl = app.clone();
+    let pkg_dl = package.to_string();
+    let fname_dl = filename.to_string();
+    let (downloaded_bytes, used_threads) = run_async(async {
+        download_file_parallel(
+            &info.archive_url,
+            info.size,
+            &part_path,
+            ticket,
+            move |cur, total, speed, threads| {
+                let dl_pct = cur
+                    .saturating_mul(85)
+                    .checked_div(total.max(1))
+                    .unwrap_or(0)
+                    .min(85) as u8;
+                let speed_mb = speed as f64 / (1024.0 * 1024.0);
+                let eta = format_eta(total.saturating_sub(cur), speed);
+                let line = format!(
+                    "{dl_pct}% • {} / {} • {:.1} MB/s ({threads}x) • ETA {eta} • {fname_dl}",
+                    format_mb(cur),
+                    format_mb(total),
+                    speed_mb,
+                );
+                emit_progress(
+                    &app_dl,
+                    &pkg_dl,
+                    "downloading",
+                    dl_pct,
+                    cur,
+                    total,
+                    speed,
+                    threads,
+                    &line,
+                );
+            },
+        )
+        .await
+    })?;
+
+    library::check(ticket)?;
+
+    if let Some(expected_sha1) = &info.sha1 {
+        let app_v = app.clone();
+        let pkg_v = package.to_string();
+        verify_sha1(&part_path, expected_sha1, ticket, move |cur, total| {
+            let pct = 85
+                + cur
+                    .saturating_mul(5)
+                    .checked_div(total.max(1))
+                    .unwrap_or(0)
+                    .min(5) as u8;
+            let line = format!(
+                "{pct}% • Verifying SHA-1 ({} / {})…",
+                format_mb(cur),
+                format_mb(total)
+            );
+            emit_progress(
+                &app_v,
+                &pkg_v,
+                "verifying",
+                pct,
+                cur,
+                total,
+                0,
+                used_threads,
+                &line,
+            );
+        })?;
+    }
+
+    library::check(ticket)?;
+
+    let parent_dir = target_dir.parent().ok_or("Invalid SDK target directory")?;
+    fs::create_dir_all(parent_dir).map_err(error)?;
+    let safe_name = package.replace(';', "-");
+    let staging_dir = parent_dir.join(format!(".staging-{}-{}", safe_name, std::process::id()));
+    let _ = fs::remove_dir_all(&staging_dir);
+
+    struct DirGuard(PathBuf, bool);
+    impl Drop for DirGuard {
+        fn drop(&mut self) {
+            if self.1 {
+                let _ = fs::remove_dir_all(&self.0);
+            }
+        }
+    }
+    let mut stage_guard = DirGuard(staging_dir.clone(), true);
+
+    let app_ex = app.clone();
+    let pkg_ex = package.to_string();
+    extract_system_image_zip(&part_path, &staging_dir, ticket, move |cur, total| {
+        let pct = 90
+            + cur
+                .saturating_mul(9)
+                .checked_div(total.max(1))
+                .unwrap_or(0)
+                .min(9) as u8;
+        let line = format!(
+            "{pct}% • Extracting {pkg_ex} ({} / {})…",
+            format_mb(cur),
+            format_mb(total)
+        );
+        emit_progress(
+            &app_ex,
+            &pkg_ex,
+            "extracting",
+            pct,
+            cur,
+            total,
+            0,
+            used_threads,
+            &line,
+        );
+    })?;
+
+    write_sdk_tool_package_xml(&staging_dir, &info)?;
+    record_android_sdk_license(sdk_path);
+
+    let _ = fs::remove_file(&part_path);
+    let _ = fs::remove_dir(&dl_dir);
+
+    if target_dir.exists() {
+        let backup = parent_dir.join(format!(".old-{}-{}", safe_name, std::process::id()));
+        let _ = fs::remove_dir_all(&backup);
+        library::rename_retry(&target_dir, &backup)?;
+        if let Err(e) = library::rename_retry(&staging_dir, &target_dir) {
+            let _ = library::rename_retry(&backup, &target_dir);
+            return Err(e);
+        }
+        let _ = fs::remove_dir_all(&backup);
+    } else {
+        library::rename_retry(&staging_dir, &target_dir)?;
+    }
+    stage_guard.1 = false;
+
+    crate::sdk::invalidate_image_cache();
+
+    emit_progress(
+        app,
+        package,
+        "done",
+        100,
+        downloaded_bytes,
+        downloaded_bytes,
+        0,
+        used_threads,
+        &format!("100% • Installed {package}."),
+    );
+    Ok(true)
+}
+
+/// 1-click installer for all missing core Android SDK components (`cmdline-tools;latest`,
+/// `platform-tools`, and `emulator`) into `sdk_path` using the 8-thread native downloader.
+pub fn install_full_sdk_fast(
+    app: &tauri::AppHandle,
+    sdk_path: &Path,
+) -> Result<Vec<String>, String> {
+    fs::create_dir_all(sdk_path).map_err(error)?;
+    let mut installed = Vec::new();
+    let checks: [(&str, bool); 3] = [
+        (
+            "cmdline-tools;latest",
+            crate::sdk::check_sdk_tools(sdk_path).is_ok(),
+        ),
+        (
+            "platform-tools",
+            crate::sdk::get_adb_path(sdk_path).is_file(),
+        ),
+        (
+            "emulator",
+            crate::sdk::get_emulator_path(sdk_path).is_file(),
+        ),
+    ];
+    for (pkg, already_ok) in checks {
+        if already_ok {
+            continue;
+        }
+        let ok = install_sdk_tool_fast(app, sdk_path, pkg)?;
+        if !ok {
+            return Err(format!("Could not find {pkg} in Google SDK repository"));
+        }
+        installed.push(pkg.to_string());
+    }
+    Ok(installed)
 }

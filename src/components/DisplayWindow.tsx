@@ -13,7 +13,7 @@ import {
   AlertCircle,
   Info,
 } from "lucide-react";
-import { Screen } from "./Studio";
+import { Screen, type StreamTelemetry } from "./Studio";
 import type { Device } from "./DeviceCard";
 import { studio, task, ToastKind } from "../workspace";
 
@@ -33,6 +33,7 @@ export default function DisplayWindow() {
   const [bootSince, setBootSince] = useState<number | null>(null);
   const [nowSec, setNowSec] = useState(() => Math.floor(Date.now() / 1000));
   const [toast, setToast] = useState<ToastItem | null>(null);
+  const [telemetry, setTelemetry] = useState<StreamTelemetry | null>(null);
   const toastTimer = useRef(0);
 
   const showToast = useCallback((text: string, kind: ToastKind = "info") => {
@@ -213,10 +214,47 @@ export default function DisplayWindow() {
           ? "error"
           : "stopped";
 
+  const telemetryLabel =
+    status === "running" && telemetry?.live
+      ? [
+          telemetry.engine === "gpu"
+            ? "GPU"
+            : telemetry.engine === "h264"
+              ? "H264"
+              : telemetry.engine === "raw"
+                ? "RAW"
+                : null,
+          telemetry.reconnecting
+            ? "Reconnecting"
+            : telemetry.fps !== null
+              ? telemetry.idle
+                ? "Idle"
+                : `${telemetry.fps} FPS`
+              : null,
+          telemetry.latencyMs !== null && !telemetry.reconnecting
+            ? `${telemetry.latencyMs}ms`
+            : null,
+        ]
+          .filter(Boolean)
+          .join(" · ")
+      : "";
+
+  const startDrag = (e: React.MouseEvent<HTMLElement>) => {
+    if (e.button !== 0) return;
+    if ((e.target as HTMLElement)?.closest("button")) return;
+    try {
+      getCurrentWindow().startDragging().catch(() => {});
+    } catch {}
+  };
+
   return (
     <div className="app dw-root" data-theme={theme}>
       {/* Single Minimalist Draggable Chrome Bar */}
-      <header className="dw-titlebar" data-tauri-drag-region>
+      <header
+        className="dw-titlebar"
+        data-tauri-drag-region
+        onMouseDown={startDrag}
+      >
         <div className="dw-title-left" data-tauri-drag-region>
           <span
             className={`status-dot ${statusKind}`}
@@ -225,6 +263,14 @@ export default function DisplayWindow() {
           <span className="dw-device-name" data-tauri-drag-region>
             {displayName}
           </span>
+          {telemetryLabel && (
+            <span
+              className={`dw-telemetry ${telemetry?.engine === "gpu" ? "gpu" : ""}`}
+              data-tauri-drag-region
+            >
+              {telemetryLabel}
+            </span>
+          )}
         </div>
 
         <div className="dw-win-controls">
@@ -257,7 +303,7 @@ export default function DisplayWindow() {
 
       <main className="dw-body">
         {status === "running" ? (
-          <Screen id={id} port={port} detached />
+          <Screen id={id} port={port} detached onTelemetry={setTelemetry} />
         ) : isTransitioning ? (
           <div className="dw-boot-stage">
             <div className="dw-boot-card">

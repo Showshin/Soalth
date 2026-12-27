@@ -2561,14 +2561,28 @@ fieldset:disabled {
 
 .ws-setup-head {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px;
+  flex-wrap: wrap;
 }
 
-.ws-setup-head svg {
+.ws-setup-head-main {
+  display: flex;
+  align-items: flex-start;
+  gap: 10px;
+  min-width: 0;
+  flex: 1;
+}
+
+.ws-setup-head-main svg {
   color: var(--warning);
   flex-shrink: 0;
   margin-top: 2px;
+}
+
+.ws-setup-cta {
+  flex-shrink: 0;
 }
 
 .ws-setup-head strong {
@@ -3190,6 +3204,18 @@ fieldset:disabled {
   border: 1px solid var(--border-subtle);
 }
 
+.disp-engine-chip {
+  font-size: 10px;
+  font-weight: 600;
+  letter-spacing: 0.05em;
+}
+
+.disp-engine-chip.gpu {
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: transparent;
+}
+
 .disp-stage {
   display: flex;
   align-items: stretch;
@@ -3448,6 +3474,8 @@ fieldset:disabled {
 }
 
 .dw-titlebar {
+  position: relative;
+  z-index: 20;
   height: 36px;
   flex-shrink: 0;
   display: flex;
@@ -3458,6 +3486,11 @@ fieldset:disabled {
   background: var(--bg-sidebar);
   border-bottom: 1px solid var(--border);
   user-select: none;
+  cursor: grab;
+}
+
+.dw-titlebar:active {
+  cursor: grabbing;
 }
 
 .dw-title-left {
@@ -3476,6 +3509,24 @@ fieldset:disabled {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
+}
+
+.dw-telemetry {
+  font-family: var(--font-mono);
+  font-size: 10px;
+  color: var(--text-muted);
+  padding: 1.5px 6px;
+  border-radius: 99px;
+  background: var(--bg-root);
+  border: 1px solid var(--border-subtle);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.dw-telemetry.gpu {
+  color: var(--success);
+  background: var(--success-soft);
+  border-color: transparent;
 }
 
 .dw-win-controls {
@@ -3897,13 +3948,26 @@ fieldset:disabled {
   gap: 4px;
 }
 
-.uninstall-next-step {
-  padding: 9px 11px;
+.settings-sdk-actions {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  margin-top: 4px;
+}
+
+.settings-sdk-actions .btn-primary {
+  flex-shrink: 0;
+}
+
+.settings-sdk-progress {
+  margin-top: 6px;
+  padding: 10px 12px;
   border-radius: var(--radius-sm);
   border: 1px solid var(--border);
   background: var(--bg-sidebar);
-  font-size: 12px;
-  color: var(--text-primary);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
 }
 
 .uninstall-warnings {

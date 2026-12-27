@@ -18,7 +18,7 @@ pub fn setup(app: &mut tauri::App) -> Result<(), Box<dyn std::error::Error>> {
     }
     let menu = MenuBuilder::new(app)
         .text("open", "Open Soalth")
-        .text("quit", "Quit & Stop All")
+        .text("quit", "Quit")
         .build()?;
     let mut builder = TrayIconBuilder::new()
         .menu(&menu)
@@ -94,6 +94,97 @@ fn encode_query_component(s: &str) -> String {
     out
 }
 
+/// Compute guaranteed on-screen physical `(x, y, width, height)` for a detached Display Popup
+/// inside a monitor's usable work area (`wa_*` in physical pixels, `scale` = monitor DPI factor).
+/// Never overflows the top/bottom of high-DPI Windows laptops (e.g., 1080p @ 125%/150% or 768p).
+pub fn compute_popup_bounds(
+    wa_x: i32,
+    wa_y: i32,
+    wa_w: u32,
+    wa_h: u32,
+    scale: f64,
+    main_right_edge: Option<i32>,
+    stagger_idx: usize,
+) -> (i32, i32, u32, u32) {
+    let s = if scale.is_finite() && scale > 0.25 {
+        scale
+    } else {
+        1.0
+    };
+    let margin = (16.0 * s).round().max(8.0) as u32;
+    let avail_w = wa_w.saturating_sub(margin * 2).max(260);
+    let avail_h = wa_h.saturating_sub(margin * 2).max(380);
+
+    let ideal_h = (720.0 * s).round() as u32;
+    let phys_h = ideal_h.min(avail_h);
+    let logical_h = (phys_h as f64) / s;
+
+    // Keep phone aspect ratio (~9:19.5) plus 36px titlebar and 42px side rail.
+    let ideal_logical_w = if logical_h < 700.0 {
+        ((logical_h - 56.0) * 0.46 + 64.0).clamp(300.0, 390.0)
+    } else {
+        390.0
+    };
+    let phys_w = ((ideal_logical_w * s).round() as u32).min(avail_w);
+
+    let step = ((stagger_idx % 5) as f64 * 24.0 * s).round() as i32;
+    let min_x = wa_x.saturating_add(margin as i32);
+    let max_x = wa_x
+        .saturating_add(wa_w as i32)
+        .saturating_sub(phys_w as i32)
+        .saturating_sub(margin as i32)
+        .max(min_x);
+    let min_y = wa_y.saturating_add(margin as i32);
+    let max_y = wa_y
+        .saturating_add(wa_h as i32)
+        .saturating_sub(phys_h as i32)
+        .saturating_sub(margin as i32)
+        .max(min_y);
+
+    // Prefer docking neatly to the right of the main window if room; otherwise center in work area.
+    let centered_x = wa_x.saturating_add(((wa_w.saturating_sub(phys_w)) / 2) as i32);
+    let preferred_x = match main_right_edge {
+        Some(right) => {
+            let gap = (12.0 * s).round() as i32;
+            let docked = right.saturating_add(gap);
+            if docked <= max_x && docked >= min_x {
+                docked
+            } else {
+                centered_x
+            }
+        }
+        None => centered_x,
+    };
+    let centered_y = wa_y.saturating_add(((wa_h.saturating_sub(phys_h)) / 2) as i32);
+
+    let x = preferred_x.saturating_add(step).clamp(min_x, max_x);
+    let y = centered_y.saturating_add(step).clamp(min_y, max_y);
+    (x, y, phys_w, phys_h)
+}
+
+fn active_work_area(app: &tauri::AppHandle) -> Option<(i32, i32, u32, u32, f64, Option<i32>)> {
+    let main_win = app.get_webview_window("main");
+    let monitor = main_win
+        .as_ref()
+        .and_then(|w| w.current_monitor().ok().flatten())
+        .or_else(|| app.primary_monitor().ok().flatten())?;
+    let wa = monitor.work_area();
+    let scale = monitor.scale_factor();
+    let main_right = main_win.as_ref().and_then(|w| {
+        let pos = w.outer_position().ok()?;
+        let sz = w.outer_size().ok()?;
+        Some(pos.x.saturating_add(sz.width as i32))
+    });
+    Some((
+        wa.position.x,
+        wa.position.y,
+        wa.size.width,
+        wa.size.height,
+        scale,
+        main_right,
+    ))
+}
+
 pub fn open_display_window_for(
     app: &tauri::AppHandle,
     id: &str,
@@ -103,25 +194,84 @@ pub fn open_display_window_for(
     let label = display_window_label(id);
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
+        // If an existing frameless popup ever drifted above the top edge or off-screen, clamp it back.
+        if let Some((wa_x, wa_y, wa_w, wa_h, scale, main_right)) = active_work_area(app) {
+            let needs_clamp = existing
+                .outer_position()
+                .ok()
+                .zip(existing.outer_size().ok())
+                .is_none_or(|(p, sz)| {
+                    p.y < wa_y
+                        || p.x < wa_x.saturating_sub((sz.width / 2) as i32)
+                        || p.x > wa_x.saturating_add(wa_w as i32).saturating_sub(80)
+                        || p.y > wa_y.saturating_add(wa_h as i32).saturating_sub(80)
+                        || sz.height > wa_h
+                });
+            if needs_clamp {
+                let (x, y, w, h) =
+                    compute_popup_bounds(wa_x, wa_y, wa_w, wa_h, scale, main_right, 0);
+                let _ = existing.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(w, h)));
+                let _ = existing.set_position(tauri::Position::Physical(
+                    tauri::PhysicalPosition::new(x, y),
+                ));
+            }
+        }
         let _ = existing.show();
         let _ = existing.set_focus();
         return Ok(());
     }
+
+    let open_displays = app
+        .webview_windows()
+        .keys()
+        .filter(|k| k.starts_with("display-"))
+        .count();
+
+    let bounds = active_work_area(app).map(|(wa_x, wa_y, wa_w, wa_h, scale, main_right)| {
+        (
+            scale,
+            compute_popup_bounds(wa_x, wa_y, wa_w, wa_h, scale, main_right, open_displays),
+        )
+    });
+
+    let (init_w, init_h) = match bounds {
+        Some((scale, (_, _, pw, ph))) => ((pw as f64) / scale, (ph as f64) / scale),
+        None => (390.0, 720.0),
+    };
+
     let url = format!(
         "index.html?window=display&id={}&name={}&port={}",
         encode_query_component(id),
         encode_query_component(display_name),
         port
     );
-    tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App(url.into()))
-        .title(format!("Soalth — {display_name}"))
-        .inner_size(396.0, 756.0)
-        .min_inner_size(310.0, 500.0)
-        .resizable(true)
-        .decorations(false)
-        .shadow(true)
-        .build()
-        .map_err(error)?;
+    let mut builder =
+        tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::App(url.into()))
+            .title(format!("Soalth — {display_name}"))
+            .inner_size(init_w, init_h)
+            .min_inner_size(280.0, 420.0)
+            .resizable(true)
+            .decorations(false)
+            .shadow(true)
+            .background_color(tauri::window::Color(16, 17, 20, 255))
+            .visible(false);
+    if bounds.is_none() {
+        builder = builder.center();
+    }
+    let win = builder.build().map_err(error)?;
+
+    // Apply exact physical size & position AFTER HWND creation so Windows multi-DPI scaling
+    // never shifts the frameless titlebar off the top of the monitor.
+    if let Some((_, (px, py, pw, ph))) = bounds {
+        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(pw, ph)));
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            px, py,
+        )));
+    } else {
+        let _ = win.center();
+    }
+    let _ = win.show();
+    let _ = win.set_focus();
     Ok(())
 }
 
@@ -183,6 +333,49 @@ pub async fn studio(state: State<'_>, op: String, id: String, v: V) -> Res<V> {
 fn run(s: &std::sync::Arc<AppState>, op: &str, id: &str, v: V) -> Res<V> {
     let store = &s.device_store;
     match op {
+        "install_sdk" => {
+            let _guard = s.emulator_store.operations.lock().map_err(error)?;
+            let requested = v["path"]
+                .as_str()
+                .map(str::trim)
+                .filter(|p| !p.is_empty())
+                .map(std::path::PathBuf::from);
+            let sdk_root = {
+                let mut cfg = s.config.lock().map_err(error)?;
+                let target = if let Some(req) = requested {
+                    req
+                } else if let Some(ref existing) = cfg.sdk_path {
+                    if !existing.trim().is_empty() {
+                        std::path::PathBuf::from(existing)
+                    } else {
+                        sdk::default_sdk_dir()
+                            .ok_or("Could not determine default Android SDK location")?
+                    }
+                } else {
+                    sdk::default_sdk_dir()
+                        .ok_or("Could not determine default Android SDK location")?
+                };
+                fs::create_dir_all(&target).map_err(error)?;
+                let target_str = target.to_string_lossy().to_string();
+                if cfg.sdk_path.as_deref() != Some(target_str.as_str()) {
+                    cfg.sdk_path = Some(target_str);
+                    config::save(&crate::paths::config_file(), &cfg)?;
+                }
+                target
+            };
+            let app = s
+                .app_handle
+                .lock()
+                .map_err(error)?
+                .clone()
+                .ok_or("Application handle unavailable")?;
+            let installed = crate::downloader::install_full_sdk_fast(&app, &sdk_root)?;
+            sdk::invalidate_image_cache();
+            return Ok(json!({
+                "sdkPath": sdk_root.to_string_lossy().to_string(),
+                "installed": installed,
+            }));
+        }
         "repair_tools" => {
             let root = s.sdk()?;
             if !sdk::can_repair_tools(&root) {
@@ -226,12 +419,19 @@ fn run(s: &std::sync::Arc<AppState>, op: &str, id: &str, v: V) -> Res<V> {
             return Ok(all);
         }
         "info" => {
-            let sdk = s.sdk().unwrap_or_default();
+            let sdk_opt = s.sdk().ok();
+            let sdk = sdk_opt.clone().unwrap_or_default();
+            let default_sdk = sdk::default_sdk_dir()
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
+            let sdk_path_str = sdk_opt
+                .map(|p| p.to_string_lossy().to_string())
+                .unwrap_or_default();
             let exe_path = std::env::current_exe()
                 .map(|p| p.to_string_lossy().to_string())
                 .unwrap_or_else(|_| "soalth.exe".into());
             return Ok(
-                json!({"abi":config::native_abi(),"api":api_server::running(),"adb":sdk::get_adb_path(&sdk).is_file(),"repairTools":sdk::can_repair_tools(&sdk),"sdk":sdk::check_sdk_tools(&sdk).is_ok(),"emulator":sdk::get_emulator_path(&sdk).is_file(),"free":fs2::available_space(&store.devices_dir).map_err(error)?,"library":store.devices_dir,"signed":option_env!("SOALTH_UPDATE_KEY").is_some_and(|k|!k.trim().is_empty()),"recommendedCpu":crate::avd_manager::recommended_cpu_cores(),"mcpTools":crate::mcp::tool_definitions().len(),"mcpResources":crate::mcp::resource_definitions().len(),"exePath":exe_path}),
+                json!({"abi":config::native_abi(),"api":api_server::running(),"adb":sdk::get_adb_path(&sdk).is_file(),"repairTools":sdk::can_repair_tools(&sdk),"sdk":sdk::check_sdk_tools(&sdk).is_ok(),"sdkPath":sdk_path_str,"defaultSdkPath":default_sdk,"emulator":sdk::get_emulator_path(&sdk).is_file(),"free":fs2::available_space(&store.devices_dir).map_err(error)?,"library":store.devices_dir,"signed":option_env!("SOALTH_UPDATE_KEY").is_some_and(|k|!k.trim().is_empty()),"recommendedCpu":crate::avd_manager::recommended_cpu_cores(),"mcpTools":crate::mcp::tool_definitions().len(),"mcpResources":crate::mcp::resource_definitions().len(),"exePath":exe_path}),
             );
         }
         "gallery" => {
@@ -392,6 +592,9 @@ fn run(s: &std::sync::Arc<AppState>, op: &str, id: &str, v: V) -> Res<V> {
             Ok(json!(base64::engine::general_purpose::STANDARD.encode(png)))
         }
         "stats" => {
+            if let Ok((cpu, ram, total)) = crate::display_stream::read_fast_stats(&d.id, d.port) {
+                return Ok(json!({ "cpu": cpu, "ram": ram, "total": total }));
+            }
             let cpu = command(
                 &sdk,
                 d.port,

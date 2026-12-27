@@ -241,17 +241,4 @@ impl DeviceStore {
             .map_err(error)?;
         Ok(())
     }
-
-    /// Release open SQLite and OS lock file handles so the data directory can be
-    /// cleanly deleted on Windows during Clean Uninstall.
-    pub fn release_handles_for_uninstall(&self) {
-        if let Ok(mut db) = self.db.lock() {
-            if let Ok(mem) = Connection::open_in_memory() {
-                *db = mem;
-            }
-        }
-        if let Ok(mut lock) = self._lock.lock() {
-            *lock = None;
-        }
-    }
 }

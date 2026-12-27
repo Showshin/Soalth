@@ -1,3 +1,4 @@
+import http from "node:http";
 import { expect, test } from "@playwright/test";
 test.beforeEach(async ({ page }) => {
   await page.addInitScript(() => {
@@ -659,17 +660,18 @@ test("detached Display Window recovers offline device via Restart & shows emulat
   ).toBe(true);
 });
 
-test("Settings Uninstall & Clean Up modal: defaults, sizes, and clean_uninstall IPC", async ({
+test("Settings Delete All Data modal: 5 options, confirmation guard, and clean_uninstall IPC", async ({
   page,
 }) => {
   await page.addInitScript(() => {
     const w = window as any;
     w.uninstallCalls = [];
+    w.confirmResult = false;
     w.__TAURI_INTERNALS__ = {
       invoke: async (cmd: string, args: any) => {
         w.uninstallCalls.push({ cmd, args });
-        if (cmd === "plugin:dialog|message") return "Ok";
-        if (cmd.startsWith("plugin:dialog|")) return true;
+        if (cmd === "plugin:dialog|message") return w.confirmResult ? "Ok" : "Cancel";
+        if (cmd.startsWith("plugin:dialog|")) return w.confirmResult;
         if (cmd === "list_devices") return [];
         if (cmd === "list_profiles") return [];
         if (cmd === "get_config")
@@ -688,7 +690,6 @@ test("Settings Uninstall & Clean Up modal: defaults, sizes, and clean_uninstall 
             platform: "windows",
             runningDevices: 1,
             androidStudioDetected: false,
-            msiProductCode: "{E8F4A912-3C7B-4D1E-9A56-7B2C1D8E4F01}",
             items: {
               devices: {
                 exists: true,
@@ -717,12 +718,6 @@ test("Settings Uninstall & Clean Up modal: defaults, sizes, and clean_uninstall 
                 bytes: 3_435_973_836,
                 sharedWarning: false,
               },
-              appUninstall: {
-                available: true,
-                method: "msiexec",
-                detail:
-                  "Windows Installer removes soalth.exe, Start Menu shortcut, and Apps & Features registry",
-              },
             },
           };
         if (cmd === "studio" && args.op === "clean_uninstall")
@@ -734,10 +729,6 @@ test("Settings Uninstall & Clean Up modal: defaults, sizes, and clean_uninstall 
               "Removed Soalth data, settings, and cache",
             ],
             warnings: [],
-            launchedUninstaller: true,
-            nextStep:
-              "Windows Installer opened — confirm Yes to remove Soalth and its registry entries.",
-            exiting: true,
           };
         return null;
       },
@@ -747,26 +738,40 @@ test("Settings Uninstall & Clean Up modal: defaults, sizes, and clean_uninstall 
   await page.setViewportSize({ width: 1180, height: 760 });
   await page.goto("/");
   await page.getByRole("button", { name: "Settings" }).click();
-  await expect(page.getByRole("button", { name: /Uninstall & Clean Up/i })).toBeVisible();
-  await page.getByRole("button", { name: /Uninstall & Clean Up/i }).click();
+  await expect(page.getByRole("button", { name: "Install SDK" })).toBeVisible();
+  await expect(page.getByRole("button", { name: "Delete All Data" })).toBeVisible();
+  await expect(page.getByText(/Uninstall & Clean Up/i)).toHaveCount(0);
+  await page.screenshot({ path: ".test-results/settings-sdk-and-delete.png" });
 
-  const dialog = page.getByRole("dialog", { name: "Uninstall & Clean Up" });
+  await page.getByRole("button", { name: "Delete All Data" }).click();
+
+  const dialog = page.getByRole("dialog", { name: "Delete All Data" });
   await expect(dialog).toBeVisible();
   await expect(dialog.getByText("5.72 GB")).toBeVisible();
 
-  // All 6 checkboxes checked by default when Android Studio is not detected.
+  // Only the 5 data checkboxes exist (no Uninstall Soalth app & Registry option).
   const checkboxes = dialog.locator('input[type="checkbox"]');
-  await expect(checkboxes).toHaveCount(6);
-  for (let i = 0; i < 6; i++) {
+  await expect(checkboxes).toHaveCount(5);
+  for (let i = 0; i < 5; i++) {
     await expect(checkboxes.nth(i)).toBeChecked();
   }
+  await expect(dialog.getByText(/Uninstall Soalth app/i)).toHaveCount(0);
 
-  await page.screenshot({ path: ".test-results/uninstall-cleanup-modal.png" });
+  await page.screenshot({ path: ".test-results/delete-all-data-modal.png" });
 
-  await dialog.getByRole("button", { name: "Clean Up & Uninstall" }).click();
-  await expect(
-    dialog.getByText("Cleanup complete — handing off to OS uninstaller"),
-  ).toBeVisible();
+  // 1. Declining confirmation must NOT run clean_uninstall.
+  await dialog.getByRole("button", { name: "Delete All Data" }).click();
+  const afterCancel = await page.evaluate(() => (window as any).uninstallCalls);
+  expect(
+    afterCancel.some((c: any) => c.cmd === "studio" && c.args.op === "clean_uninstall"),
+  ).toBe(false);
+
+  // 2. Accepting confirmation executes clean_uninstall cleanly without uninstallApp.
+  await page.evaluate(() => {
+    (window as any).confirmResult = true;
+  });
+  await dialog.getByRole("button", { name: "Delete All Data" }).click();
+  await expect(dialog.getByText("Selected data deleted")).toBeVisible();
 
   const calls = await page.evaluate(() => (window as any).uninstallCalls);
   expect(
@@ -777,9 +782,278 @@ test("Settings Uninstall & Clean Up modal: defaults, sizes, and clean_uninstall 
         c.args.v?.removeDevices === true &&
         c.args.v?.removeAppData === true &&
         c.args.v?.removeAndroidSdk === true &&
-        c.args.v?.uninstallApp === true,
+        c.args.v?.uninstallApp === undefined,
     ),
   ).toBe(true);
 });
+
+test("Workspace 1-click Install Android SDK banner and direct tool installers", async ({
+  page,
+}) => {
+  await page.addInitScript(() => {
+    const w = window as any;
+    w.sdkCalls = [];
+    w.sdkInstalled = false;
+    w.__TAURI_INTERNALS__ = {
+      invoke: async (cmd: string, args: any = {}) => {
+        w.sdkCalls.push({ cmd, args });
+        if (cmd === "plugin:dialog|message") return "Ok";
+        if (cmd.startsWith("plugin:dialog|")) return true;
+        if (cmd === "list_devices") return [];
+        if (cmd === "list_profiles") return [];
+        if (cmd === "get_config")
+          return {
+            sdk_path: w.sdkInstalled
+              ? "C:\\Users\\Admin\\AppData\\Local\\Android\\Sdk"
+              : null,
+            devices_dir: "C:\\Users\\Admin\\AppData\\Local\\soalth\\devices",
+            api_server_port: 8742,
+            default_headless: false,
+            auto_start_api: false,
+            default_api_level: 35,
+            default_abi: "x86_64",
+            default_tag: "google_apis_playstore",
+            api_token: "slt_demo_token_1234",
+          };
+        if (cmd === "studio" && args.op === "info")
+          return {
+            abi: "x86_64",
+            api: false,
+            adb: w.sdkInstalled,
+            repairTools: false,
+            sdk: w.sdkInstalled,
+            sdkPath: w.sdkInstalled
+              ? "C:\\Users\\Admin\\AppData\\Local\\Android\\Sdk"
+              : "",
+            defaultSdkPath: "C:\\Users\\Admin\\AppData\\Local\\Android\\Sdk",
+            emulator: w.sdkInstalled,
+            free: 45_000_000_000,
+            library: "C:\\Users\\Admin\\AppData\\Local\\soalth\\devices",
+            mcpTools: 23,
+            mcpResources: 4,
+          };
+        if (cmd === "studio" && args.op === "install_sdk") {
+          w.sdkInstalled = true;
+          return {
+            sdkPath: "C:\\Users\\Admin\\AppData\\Local\\Android\\Sdk",
+            installed: ["cmdline-tools;latest", "platform-tools", "emulator"],
+          };
+        }
+        if (cmd === "studio")
+          return {
+            preferences: {},
+            storage: [],
+            images: [],
+            backups: [],
+            history: [],
+          }[args.op];
+        return null;
+      },
+    };
+  });
+
+  await page.setViewportSize({ width: 1180, height: 760 });
+  await page.goto("/");
+  await page.getByRole("button", { name: "Workspace" }).click();
+
+  await expect(page.getByText("Android SDK setup required")).toBeVisible();
+  const installSdkBtn = page.getByRole("button", { name: "Install Android SDK" });
+  await expect(installSdkBtn).toBeVisible();
+  await expect(installSdkBtn).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Install cmdline-tools" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Install platform-tools" })).toBeEnabled();
+  await expect(page.getByRole("button", { name: "Install emulator" })).toBeEnabled();
+
+  await page.screenshot({ path: ".test-results/workspace-sdk-install-dark.png" });
+  await page.getByTitle("Theme").click();
+  await page.waitForTimeout(150);
+  await page.screenshot({ path: ".test-results/workspace-sdk-install-light.png" });
+  await page.getByTitle("Theme").click();
+
+  await installSdkBtn.click();
+  await expect(page.getByText("Android SDK setup required")).toHaveCount(0);
+  await expect(page.locator(".ws-kpi-value").filter({ hasText: "Ready" })).toBeVisible();
+
+  const calls = await page.evaluate(() => (window as any).sdkCalls);
+  expect(
+    calls.some((c: any) => c.cmd === "studio" && c.args.op === "install_sdk"),
+  ).toBe(true);
+});
+
+test("Live 60 FPS Host GPU stream (SLGR): Display tab and Detached Popup telemetry, low latency, and zero scrollbars", async ({
+  page,
+}) => {
+  const dispW = 270;
+  const dispH = 600;
+  const natW = 1080;
+  const natH = 2400;
+  const pixelBytes = dispW * dispH * 4;
+
+  // Pre-build 4 distinct animated Android-style RGBA frames for zero-overhead 60 FPS streaming.
+  const frames = [0, 1, 2, 3].map((idx) => {
+    const pkt = Buffer.allocUnsafe(24 + pixelBytes);
+    pkt.write("SLGR", 0, "ascii");
+    pkt.writeUInt32LE(natW, 4);
+    pkt.writeUInt32LE(natH, 8);
+    pkt.writeUInt32LE(dispW, 12);
+    pkt.writeUInt32LE(dispH, 16);
+    pkt.writeUInt32LE(pixelBytes, 20);
+    let p = 24;
+    for (let y = 0; y < dispH; y++) {
+      const isStatusBar = y < 26;
+      const isCard = y >= 90 + idx * 14 && y < 190 + idx * 14;
+      const isNav = y > dispH - 22;
+      for (let x = 0; x < dispW; x++) {
+        let r = 236,
+          g = 238,
+          b = 243;
+        if (isStatusBar || isNav) {
+          r = 22;
+          g = 24;
+          b = 28;
+        } else if (isCard && x > 18 && x < dispW - 18) {
+          r = 232;
+          g = 93;
+          b = 58;
+        }
+        pkt[p++] = r;
+        pkt[p++] = g;
+        pkt[p++] = b;
+        pkt[p++] = 255;
+      }
+    }
+    return pkt;
+  });
+
+  const activeTimers = new Set<ReturnType<typeof setInterval>>();
+  const server = http.createServer((req, res) => {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, { "Access-Control-Allow-Origin": "*" });
+      res.end();
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    });
+    let seq = 0;
+    res.write(frames[seq++ % frames.length]);
+    const timer = setInterval(() => {
+      if (res.writableEnded || res.destroyed) {
+        clearInterval(timer);
+        activeTimers.delete(timer);
+        return;
+      }
+      res.write(frames[seq++ % frames.length]);
+    }, 16);
+    activeTimers.add(timer);
+    req.on("close", () => {
+      clearInterval(timer);
+      activeTimers.delete(timer);
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", resolve));
+  const addr = server.address();
+  const streamPort = typeof addr === "object" && addr ? addr.port : 0;
+  const streamUrl = `http://127.0.0.1:${streamPort}`;
+
+  try {
+    await page.addInitScript((url) => {
+      (window as any).__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args: any = {}) => {
+          if (cmd === "list_devices")
+            return [
+              {
+                id: "pixel_gpu",
+                display_name: "Pixel_9_Pro",
+                status: "running",
+                port: 5554,
+                api_level: 35,
+                profile: "Pixel 9 Pro",
+              },
+            ];
+          if (cmd === "get_config")
+            return {
+              default_abi: "x86_64",
+              default_tag: "google_apis_playstore",
+              default_api_level: 35,
+              api_server_port: 8742,
+              api_token: "slt_live_test",
+            };
+          if (cmd === "list_profiles") return [];
+          if (cmd === "studio" && args.op === "stream_info")
+            return { url, token: "test_gpu_tok" };
+          if (cmd === "studio" && args.op === "stats")
+            return { cpu: 18, ram: 1420, total: 3072 };
+          if (cmd === "studio" && args.op === "resources")
+            return { ram_mb: 3072, cpu_cores: 4, gpu_mode: "host", gpu_enabled: true };
+          if (cmd === "studio" && args.op === "info")
+            return {
+              sdk: "/sdk",
+              ready: true,
+              cli: true,
+              adb: true,
+              emulator: true,
+              abi: "x86_64",
+              free_bytes: 50_000_000_000,
+            };
+          if (cmd === "studio" && args.op === "input") return "OK";
+          return null;
+        },
+      };
+    }, streamUrl);
+
+    // 1. In-app Display tab live GPU 60 FPS stream
+    await page.setViewportSize({ width: 1200, height: 760 });
+    await page.goto("/");
+    await page.getByRole("button", { name: "Devices" }).click();
+    await page.locator(".device-card").filter({ hasText: "Pixel_9_Pro" }).click();
+    await page.getByRole("button", { name: "Display", exact: true }).click();
+    await expect(page.locator(".disp-engine-chip.gpu")).toHaveText("GPU");
+    await expect(page.locator(".disp-bar")).toContainText("1080 × 2400 · Portrait");
+    await expect(page.locator(".disp-bar")).toContainText(/\d+\s*FPS/);
+    // Wait ~900ms so the 1s sliding FPS window fills up cleanly.
+    await page.waitForTimeout(900);
+    const barText = (await page.locator(".disp-bar").textContent()) || "";
+    const fpsMatch = barText.match(/(\d+)\s*FPS/);
+    const msMatch = barText.match(/(\d+)\s*ms/);
+    expect(Number(fpsMatch?.[1] || 0)).toBeGreaterThanOrEqual(20);
+    expect(Number(msMatch?.[1] || 999)).toBeLessThan(120);
+    await page.screenshot({ path: ".test-results/display-tab-gpu-60fps.png" });
+
+    // 2. Detached Display Popup live GPU 60 FPS stream (dark + light, zero scrollbars)
+    await page.setViewportSize({ width: 396, height: 756 });
+    await page.goto("/?window=display&id=pixel_gpu&name=Pixel_9_Pro&port=5554");
+    await expect(page.locator(".dw-telemetry.gpu")).toBeVisible();
+    await page.waitForTimeout(900);
+    const popupTelemetry = (await page.locator(".dw-telemetry.gpu").textContent()) || "";
+    expect(popupTelemetry).toMatch(/GPU · \d+ FPS · \d+ms/);
+    const popupFps = Number(popupTelemetry.match(/(\d+)\s*FPS/)?.[1] || 0);
+    expect(popupFps).toBeGreaterThanOrEqual(20);
+
+    const overflow = await page.evaluate(() => ({
+      scrollH: document.documentElement.scrollHeight,
+      clientH: document.documentElement.clientHeight,
+      scrollW: document.documentElement.scrollWidth,
+      clientW: document.documentElement.clientWidth,
+    }));
+    expect(overflow.scrollH).toBeLessThanOrEqual(overflow.clientH);
+    expect(overflow.scrollW).toBeLessThanOrEqual(overflow.clientW);
+    await page.screenshot({ path: ".test-results/display-popup-gpu-dark.png" });
+
+    await page.evaluate(() => {
+      localStorage.theme = "light";
+      window.dispatchEvent(new StorageEvent("storage", { key: "theme", newValue: "light" }));
+    });
+    await page.waitForTimeout(150);
+    await page.screenshot({ path: ".test-results/display-popup-gpu-light.png" });
+  } finally {
+    for (const t of activeTimers) clearInterval(t);
+    server.close();
+  }
+});
+
 
 

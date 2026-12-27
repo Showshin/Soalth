@@ -1422,14 +1422,6 @@ fn delete_permanently_removes_files_and_unblocks_image_uninstall() {
 #[test]
 fn clean_uninstall_plan_and_selective_execution_respect_guards() {
     let _guard = cancel_test_lock().blocking_write();
-    // 1. Strict MSI GUID validation prevents any command injection into msiexec.
-    assert!(uninstaller::is_valid_msi_guid(
-        "{E8F4A912-3C7B-4D1E-9A56-7B2C1D8E4F01}"
-    ));
-    assert!(!uninstaller::is_valid_msi_guid("not-a-guid"));
-    assert!(!uninstaller::is_valid_msi_guid(
-        "{E8F4A912-3C7B-4D1E-9A56-7B2C1D8E4F01} && calc"
-    ));
 
     let (tmp, d) = fixture();
     let sdk_tmp = tempfile::tempdir().unwrap();
@@ -1447,14 +1439,15 @@ fn clean_uninstall_plan_and_selective_execution_respect_guards() {
     s.config.lock().unwrap().sdk_path = Some(sdk_dir.to_string_lossy().into());
     s.device_store.insert(&d).unwrap();
 
-    // 2. Plan reports live device & image counts and non-zero sizes.
+    // 1. Plan reports live device & image counts and non-zero sizes (and no appUninstall entry).
     let plan = uninstaller::plan(&s).unwrap();
     assert_eq!(plan["items"]["devices"]["count"], 1);
     assert_eq!(plan["items"]["systemImages"]["count"], 1);
     assert!(plan["items"]["systemImages"]["bytes"].as_u64().unwrap() >= 4096);
     assert_eq!(plan["items"]["androidSdk"]["exists"], true);
+    assert!(plan["items"]["appUninstall"].is_null());
 
-    // 3. Selective cleanup removes devices & system images while preserving SDK root.
+    // 2. Selective cleanup removes devices & system images while preserving SDK root.
     let res = uninstaller::execute(
         &s,
         &json!({
@@ -1462,18 +1455,17 @@ fn clean_uninstall_plan_and_selective_execution_respect_guards() {
             "removeDevices": true,
             "removeAppData": false,
             "removeSystemImages": true,
-            "removeAndroidSdk": false,
-            "uninstallApp": false
+            "removeAndroidSdk": false
         }),
     )
     .unwrap();
-    assert_eq!(res["exiting"], false);
+    assert!(res["warnings"].as_array().unwrap().is_empty());
     assert!(!tmp.path().join(&d.id).exists());
     assert!(s.device_store.list().unwrap().is_empty());
     assert!(!sdk_dir.join("system-images").exists());
     assert!(sdk_dir.is_dir());
 
-    // 4. Full SDK cleanup removes verified SDK directory.
+    // 3. Full SDK cleanup removes verified SDK directory and clears config sdk_path.
     fs::create_dir_all(sdk_dir.join("platform-tools")).unwrap();
     let res2 = uninstaller::execute(
         &s,
@@ -1482,11 +1474,512 @@ fn clean_uninstall_plan_and_selective_execution_respect_guards() {
             "removeDevices": false,
             "removeAppData": false,
             "removeSystemImages": false,
-            "removeAndroidSdk": true,
-            "uninstallApp": false
+            "removeAndroidSdk": true
         }),
     )
     .unwrap();
     assert!(res2["warnings"].as_array().unwrap().is_empty());
     assert!(!sdk_dir.exists());
+    assert!(s.config.lock().unwrap().sdk_path.is_none());
+
+    // 4. Regression guard: Delete All Data MUST NOT mark Soalth as shutting down, so the user
+    // can immediately install SDK and create/start new devices without restarting the app.
+    assert!(
+        !s.emulator_store.is_shutting_down(),
+        "Delete All Data must not latch shutting_down"
+    );
+    let post_err = s
+        .execute("start", "nonexistent_dev", Value::Null)
+        .unwrap_err();
+    assert_ne!(
+        post_err, "Soalth is shutting down",
+        "App operations must stay enabled after Delete All Data"
+    );
+}
+
+#[test]
+fn grpc_discovery_proto_and_host_gpu_promotion() {
+    // 1. Discovery INI parsing matches port.serial and extracts grpc.port + grpc.token
+    let ini = "\
+port.serial=emulator-5554
+port.adb=5555
+avd.name=soalth_pixel_9_pro
+grpc.port=8554
+grpc.token=secret_grpc_tok_123
+";
+    let ep = display_stream::parse_emulator_discovery_ini(ini, 5554).unwrap();
+    assert_eq!(ep.port, 8554);
+    assert_eq!(ep.token.as_deref(), Some("secret_grpc_tok_123"));
+    assert!(display_stream::parse_emulator_discovery_ini(ini, 5556).is_none());
+
+    // 2. Request framing for ImageFormat (RGBA8888, 1200x1200)
+    let req = display_stream::encode_grpc_image_format(1200, 1200);
+    assert_eq!(req[0], 0); // uncompressed gRPC frame
+    let msg_len = u32::from_be_bytes(req[1..5].try_into().unwrap()) as usize;
+    assert_eq!(req.len(), 5 + msg_len);
+
+    // 3. Decode Image (RGBA8888) and Image (RGB888 -> RGBA8888 expansion)
+    fn encode_varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+    let build_image_proto = |fmt: u32, w: u32, h: u32, seq: u32, pixels: &[u8]| -> Vec<u8> {
+        let mut sub = Vec::new();
+        sub.push(0x08);
+        encode_varint(fmt as u64, &mut sub);
+        sub.push(0x18);
+        encode_varint(w as u64, &mut sub);
+        sub.push(0x20);
+        encode_varint(h as u64, &mut sub);
+
+        let mut msg = Vec::new();
+        msg.push(0x0a); // field 1: ImageFormat
+        encode_varint(sub.len() as u64, &mut msg);
+        msg.extend_from_slice(&sub);
+        msg.push(0x22); // field 4: bytes image
+        encode_varint(pixels.len() as u64, &mut msg);
+        msg.extend_from_slice(pixels);
+        msg.push(0x28); // field 5: uint32 seq
+        encode_varint(seq as u64, &mut msg);
+        msg
+    };
+
+    let rgba = [
+        10u8, 20, 30, 255, 40, 50, 60, 255, 70, 80, 90, 255, 100, 110, 120, 255,
+    ];
+    let img_rgba =
+        display_stream::decode_grpc_image(&build_image_proto(1, 2, 2, 7, &rgba)).unwrap();
+    assert_eq!((img_rgba.width, img_rgba.height, img_rgba.seq), (2, 2, 7));
+    assert_eq!(img_rgba.pixels, rgba);
+
+    let rgb = [1u8, 2, 3, 4, 5, 6];
+    let img_rgb = display_stream::decode_grpc_image(&build_image_proto(2, 2, 1, 9, &rgb)).unwrap();
+    assert_eq!(img_rgb.pixels, vec![1, 2, 3, 255, 4, 5, 6, 255]);
+
+    let pkt = display_stream::encode_grpc_frame_packet(1080, 2400, 2, 2, &rgba);
+    assert_eq!(&pkt[0..4], b"SLGR");
+    assert_eq!(u32::from_le_bytes(pkt[4..8].try_into().unwrap()), 1080);
+    assert_eq!(u32::from_le_bytes(pkt[8..12].try_into().unwrap()), 2400);
+    assert_eq!(u32::from_le_bytes(pkt[12..16].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(pkt[16..20].try_into().unwrap()), 2);
+    assert_eq!(u32::from_le_bytes(pkt[20..24].try_into().unwrap()), 16);
+
+    // 4. Host GPU promotion when using -qt-hide-window (prefer_host=true)
+    let tmp = tempfile::tempdir().unwrap();
+    fs::write(
+        tmp.path().join("config.ini"),
+        "hw.gpu.enabled=yes\nhw.gpu.mode=auto\n",
+    )
+    .unwrap();
+    assert_eq!(
+        emulator::resolve_gpu_arg(tmp.path(), true).as_deref(),
+        Some("host")
+    );
+    assert_eq!(
+        emulator::resolve_gpu_arg(tmp.path(), false).as_deref(),
+        Some("auto")
+    );
+    fs::write(
+        tmp.path().join("config.ini"),
+        "hw.gpu.enabled=yes\nhw.gpu.mode=swiftshader_indirect\n",
+    )
+    .unwrap();
+    assert_eq!(
+        emulator::resolve_gpu_arg(tmp.path(), true).as_deref(),
+        Some("swiftshader_indirect")
+    );
+    fs::write(
+        tmp.path().join("config.ini"),
+        "hw.gpu.enabled=no\nhw.gpu.mode=auto\n",
+    )
+    .unwrap();
+    assert_eq!(
+        emulator::resolve_gpu_arg(tmp.path(), true).as_deref(),
+        Some("off")
+    );
+}
+
+#[tokio::test]
+async fn grpc_stream_hub_60fps_fanout_and_low_latency_benchmark() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::Arc;
+    use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
+
+    let _guard = cancel_test_lock().write().await;
+
+    // 1. Start a real HTTP/2 gRPC mock Android Emulator streaming 540x1200 RGBA8888 at 60 FPS.
+    let grpc_listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let grpc_port = grpc_listener.local_addr().unwrap().port();
+    let rpc_count = Arc::new(AtomicUsize::new(0));
+    let rpc_count_srv = rpc_count.clone();
+
+    fn varint(mut v: u64, out: &mut Vec<u8>) {
+        while v >= 0x80 {
+            out.push(((v as u8) & 0x7f) | 0x80);
+            v >>= 7;
+        }
+        out.push(v as u8);
+    }
+
+    let w = 540u32;
+    let h = 1200u32;
+    let pixel_len = (w * h * 4) as usize;
+    let mut sub = Vec::new();
+    sub.push(0x08);
+    varint(1, &mut sub); // RGBA8888
+    sub.push(0x18);
+    varint(w as u64, &mut sub);
+    sub.push(0x20);
+    varint(h as u64, &mut sub);
+    let mut proto_hdr = Vec::new();
+    proto_hdr.push(0x0a);
+    varint(sub.len() as u64, &mut proto_hdr);
+    proto_hdr.extend_from_slice(&sub);
+    proto_hdr.push(0x22);
+    varint(pixel_len as u64, &mut proto_hdr);
+
+    let mut frame_template = Vec::with_capacity(5 + proto_hdr.len() + pixel_len);
+    frame_template.push(0u8);
+    frame_template.extend_from_slice(&((proto_hdr.len() + pixel_len) as u32).to_be_bytes());
+    frame_template.extend_from_slice(&proto_hdr);
+    frame_template.resize(5 + proto_hdr.len() + pixel_len, 0x7f);
+    let frame_bytes = bytes::Bytes::from(frame_template);
+
+    let srv_task = tokio::spawn(async move {
+        while let Ok((tcp, _)) = grpc_listener.accept().await {
+            let _ = tcp.set_nodelay(true);
+            let rpc_c = rpc_count_srv.clone();
+            let fb = frame_bytes.clone();
+            tokio::spawn(async move {
+                let mut builder = h2::server::Builder::new();
+                builder
+                    .initial_window_size(16 * 1024 * 1024)
+                    .initial_connection_window_size(32 * 1024 * 1024)
+                    .max_frame_size(64 * 1024);
+                let Ok(mut conn) = builder.handshake(tcp).await else {
+                    return;
+                };
+                while let Some(Ok((req, mut respond))) = conn.accept().await {
+                    assert_eq!(
+                        req.uri().path(),
+                        "/android.emulation.control.EmulatorController/streamScreenshot"
+                    );
+                    assert_eq!(
+                        req.headers()
+                            .get("authorization")
+                            .and_then(|v| v.to_str().ok()),
+                        Some("Bearer bench_tok_60fps")
+                    );
+                    rpc_c.fetch_add(1, Ordering::SeqCst);
+                    let resp = http::Response::builder()
+                        .status(200)
+                        .header("content-type", "application/grpc")
+                        .body(())
+                        .unwrap();
+                    let Ok(mut send) = respond.send_response(resp, false) else {
+                        return;
+                    };
+                    let fb_stream = fb.clone();
+                    tokio::spawn(async move {
+                        let mut ticker =
+                            tokio::time::interval(std::time::Duration::from_micros(16_666));
+                        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+                        for _ in 0..140 {
+                            ticker.tick().await;
+                            let mut rem = fb_stream.clone();
+                            while !rem.is_empty() {
+                                send.reserve_capacity(rem.len().min(65536));
+                                let cap =
+                                    match std::future::poll_fn(|cx| send.poll_capacity(cx)).await {
+                                        Some(Ok(c)) if c > 0 => c,
+                                        _ => return,
+                                    };
+                                let chunk = rem.split_to(cap.min(rem.len()));
+                                if send.send_data(chunk, false).is_err() {
+                                    return;
+                                }
+                            }
+                        }
+                        let mut trailers = http::HeaderMap::new();
+                        trailers.insert("grpc-status", "0".parse().unwrap());
+                        let _ = send.send_trailers(trailers);
+                    });
+                }
+            });
+        }
+    });
+
+    // 2. Write discovery file & register a running mock device in AppState.
+    let disc_dir = tempfile::tempdir().unwrap();
+    let emu_port = 5678u16;
+    fs::write(
+        disc_dir.path().join("pid_4242.ini"),
+        format!(
+            "port.serial=emulator-{emu_port}\ngrpc.port={grpc_port}\ngrpc.token=bench_tok_60fps\n"
+        ),
+    )
+    .unwrap();
+    std::env::set_var("SOALTH_GRPC_DISCOVERY_DIR", disc_dir.path());
+
+    let (tmp, mut d) = fixture();
+    d.id = "bench_gpu_60fps".into();
+    d.status = "running".into();
+    d.port = emu_port;
+    let s = Arc::new(state(tmp.path()));
+    s.device_store.insert(&d).unwrap();
+
+    let (base_url, token) = display_stream::ensure_stream_server(s.clone()).unwrap();
+    let stream_port: u16 = base_url.rsplit(':').next().unwrap().parse().unwrap();
+
+    // 3. Connect TWO concurrent HTTP viewers (Display Tab + Detached Display Popup simultaneously).
+    async fn run_viewer(port: u16, id: &str, token: &str, target_frames: usize) -> (usize, f64) {
+        let mut sock = tokio::net::TcpStream::connect(("127.0.0.1", port))
+            .await
+            .unwrap();
+        let _ = sock.set_nodelay(true);
+        let req = format!(
+            "GET /stream/{id}?codec=auto&max=1200&token={token} HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n"
+        );
+        sock.write_all(req.as_bytes()).await.unwrap();
+        let mut reader = BufReader::with_capacity(256 * 1024, sock);
+        // Skip HTTP headers
+        loop {
+            let mut line = String::new();
+            reader.read_line(&mut line).await.unwrap();
+            if line == "\r\n" || line.is_empty() {
+                break;
+            }
+        }
+        let mut frames = 0usize;
+        let mut first_at = None;
+        while frames < target_frames {
+            let mut sz_line = String::new();
+            let n = reader.read_line(&mut sz_line).await.unwrap();
+            if n == 0 {
+                break;
+            }
+            let sz = usize::from_str_radix(sz_line.trim(), 16).unwrap_or(0);
+            if sz == 0 {
+                break;
+            }
+            let mut pkt = vec![0u8; sz];
+            reader.read_exact(&mut pkt).await.unwrap();
+            let mut crlf = [0u8; 2];
+            reader.read_exact(&mut crlf).await.unwrap();
+            assert_eq!(&pkt[0..4], b"SLGR");
+            assert_eq!(u32::from_le_bytes(pkt[12..16].try_into().unwrap()), 540);
+            assert_eq!(u32::from_le_bytes(pkt[16..20].try_into().unwrap()), 1200);
+            if first_at.is_none() {
+                first_at = Some(std::time::Instant::now());
+            }
+            frames += 1;
+        }
+        let elapsed = first_at
+            .map(|t| t.elapsed().as_secs_f64())
+            .unwrap_or(1.0)
+            .max(0.001);
+        let fps = ((frames.saturating_sub(1)) as f64) / elapsed;
+        (frames, fps)
+    }
+
+    let (v1, v2) = tokio::join!(
+        run_viewer(stream_port, &d.id, &token, 75),
+        run_viewer(stream_port, &d.id, &token, 75),
+    );
+
+    // Cleanup before assertions so env var is always restored.
+    display_stream::close_device_session(&d.id);
+    std::env::remove_var("SOALTH_GRPC_DISCOVERY_DIR");
+    srv_task.abort();
+
+    // Exactly ONE upstream gRPC stream served BOTH Display Tab and Popup!
+    assert_eq!(
+        rpc_count.load(Ordering::SeqCst),
+        1,
+        "Expected 1 shared gRPC stream for 2 viewers, got {}",
+        rpc_count.load(Ordering::SeqCst)
+    );
+    assert_eq!(v1.0, 75);
+    assert_eq!(v2.0, 75);
+    // Both concurrent viewers sustained >= 45 FPS at 540x1200 RGBA8888 (~300 MB/s combined fan-out!).
+    assert!(
+        v1.1 >= 45.0 && v2.1 >= 45.0,
+        "Expected >= 45 FPS on both Display Tab ({:.1} FPS) and Popup ({:.1} FPS)",
+        v1.1,
+        v2.1
+    );
+}
+
+#[test]
+fn popup_window_bounds_always_fit_inside_monitor_work_area_across_dpi() {
+    let cases = [
+        // (name, wa_x, wa_y, wa_w, wa_h, scale, main_right)
+        ("1080p@100%", 0, 0, 1920, 1040, 1.0, Some(1300)),
+        ("1080p@125%", 0, 0, 1920, 1030, 1.25, Some(1600)),
+        ("1080p@150% laptop", 0, 0, 1920, 1020, 1.5, Some(1800)),
+        ("768p@100% laptop", 0, 0, 1366, 728, 1.0, Some(1200)),
+        ("4K@200%", 0, 0, 3840, 2080, 2.0, Some(2500)),
+        ("Left secondary monitor", -1920, 40, 1920, 1000, 1.25, None),
+    ];
+    for (label, wx, wy, ww, wh, scale, main_right) in cases {
+        for stagger in 0..4 {
+            let (x, y, w, h) =
+                studio::compute_popup_bounds(wx, wy, ww, wh, scale, main_right, stagger);
+            assert!(
+                x >= wx && x + (w as i32) <= wx + (ww as i32),
+                "{label} stagger={stagger}: horizontal overflow x={x} w={w} wa=[{wx}..{}]",
+                wx + (ww as i32)
+            );
+            assert!(
+                y >= wy && y + (h as i32) <= wy + (wh as i32),
+                "{label} stagger={stagger}: vertical overflow y={y} h={h} wa=[{wy}..{}]",
+                wy + (wh as i32)
+            );
+            assert!(
+                y >= wy + 8,
+                "{label} stagger={stagger}: titlebar too close to top edge y={y} wy={wy}"
+            );
+            assert!(w >= 260 && h >= 380, "{label}: degenerate size {w}x{h}");
+        }
+    }
+}
+
+#[test]
+fn parse_sdk_repo_xml_selects_latest_stable_tool_for_os_and_arch() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sdk:sdk-repository xmlns:sdk="http://schemas.android.com/sdk/android/repo/repository2/03">
+  <remotePackage path="cmdline-tools;latest">
+    <revision><major>12</major><minor>0</minor></revision>
+    <display-name>Android SDK Command-line Tools (latest)</display-name>
+    <channelRef ref="channel-0"/>
+    <archives>
+      <archive>
+        <complete>
+          <size>150000000</size>
+          <checksum type="sha1">aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa</checksum>
+          <url>commandlinetools-win-11076708_latest.zip</url>
+        </complete>
+        <host-os>windows</host-os>
+      </archive>
+    </archives>
+  </remotePackage>
+  <remotePackage path="cmdline-tools;latest">
+    <revision><major>19</major><minor>0</minor></revision>
+    <display-name>Android SDK Command-line Tools (latest)</display-name>
+    <channelRef ref="channel-0"/>
+    <archives>
+      <archive>
+        <complete>
+          <size>165000000</size>
+          <checksum type="sha1">bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb</checksum>
+          <url>commandlinetools-win-13114758_latest.zip</url>
+        </complete>
+        <host-os>windows</host-os>
+      </archive>
+      <archive>
+        <complete>
+          <size>160000000</size>
+          <checksum type="sha1">cccccccccccccccccccccccccccccccccccccccc</checksum>
+          <url>commandlinetools-linux-13114758_latest.zip</url>
+        </complete>
+        <host-os>linux</host-os>
+      </archive>
+    </archives>
+  </remotePackage>
+  <remotePackage path="cmdline-tools;latest">
+    <revision><major>99</major><minor>0</minor></revision>
+    <display-name>Canary CLI</display-name>
+    <channelRef ref="channel-3"/>
+    <archives>
+      <archive>
+        <complete>
+          <size>170000000</size>
+          <checksum type="sha1">dddddddddddddddddddddddddddddddddddddddd</checksum>
+          <url>commandlinetools-win-canary.zip</url>
+        </complete>
+        <host-os>windows</host-os>
+      </archive>
+    </archives>
+  </remotePackage>
+  <remotePackage path="emulator">
+    <revision><major>35</major><minor>4</minor><micro>9</micro></revision>
+    <display-name>Android Emulator</display-name>
+    <channelRef ref="channel-0"/>
+    <archives>
+      <archive>
+        <complete>
+          <size>350000000</size>
+          <checksum type="sha1">1111111111111111111111111111111111111111</checksum>
+          <url>emulator-darwin_aarch64-13025442.zip</url>
+        </complete>
+        <host-os>macosx</host-os>
+        <host-arch>aarch64</host-arch>
+      </archive>
+      <archive>
+        <complete>
+          <size>360000000</size>
+          <checksum type="sha1">2222222222222222222222222222222222222222</checksum>
+          <url>emulator-darwin_x64-13025442.zip</url>
+        </complete>
+        <host-os>macosx</host-os>
+        <host-arch>x64</host-arch>
+      </archive>
+      <archive>
+        <complete>
+          <size>340000000</size>
+          <checksum type="sha1">3333333333333333333333333333333333333333</checksum>
+          <url>emulator-windows_x64-13025442.zip</url>
+        </complete>
+        <host-os>windows</host-os>
+        <host-arch>x64</host-arch>
+      </archive>
+    </archives>
+  </remotePackage>
+</sdk:sdk-repository>"#;
+
+    let base = "https://dl.google.com/android/repository/repository2-3.xml";
+
+    // Picks revision 19.0 over 12.0 and ignores canary channel-3 revision 99.0.
+    let win_cli =
+        downloader::parse_sdk_repo_xml(xml, base, "windows", "x64", "cmdline-tools;latest")
+            .unwrap();
+    assert_eq!(win_cli.revision, (19, 0, 0));
+    assert_eq!(
+        win_cli.archive_url,
+        "https://dl.google.com/android/repository/commandlinetools-win-13114758_latest.zip"
+    );
+    assert_eq!(
+        win_cli.sha1.as_deref(),
+        Some("bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb")
+    );
+
+    let linux_cli =
+        downloader::parse_sdk_repo_xml(xml, base, "linux", "x64", "cmdline-tools;latest").unwrap();
+    assert!(linux_cli
+        .archive_url
+        .ends_with("commandlinetools-linux-13114758_latest.zip"));
+
+    // Respects host-arch on macOS (arm64 vs x64) and Windows x64.
+    let mac_arm =
+        downloader::parse_sdk_repo_xml(xml, base, "macosx", "aarch64", "emulator").unwrap();
+    assert!(mac_arm
+        .archive_url
+        .ends_with("emulator-darwin_aarch64-13025442.zip"));
+    let mac_x64 = downloader::parse_sdk_repo_xml(xml, base, "macosx", "x64", "emulator").unwrap();
+    assert!(mac_x64
+        .archive_url
+        .ends_with("emulator-darwin_x64-13025442.zip"));
+    let win_emu = downloader::parse_sdk_repo_xml(xml, base, "windows", "x64", "emulator").unwrap();
+    assert!(win_emu
+        .archive_url
+        .ends_with("emulator-windows_x64-13025442.zip"));
+    assert_eq!(win_emu.revision, (35, 4, 9));
+
+    // Missing package returns None.
+    assert!(
+        downloader::parse_sdk_repo_xml(xml, base, "windows", "x64", "platform-tools").is_none()
+    );
 }

@@ -36,6 +36,7 @@ pub struct EmulatorStore {
 #[derive(Debug, Clone, Copy, Default)]
 pub struct SpawnOptions {
     pub headless: bool,
+    pub hide_qt_window: bool,
     pub cold_boot: bool,
     pub writable_system: bool,
 }
@@ -303,9 +304,23 @@ fn kill_orphaned_avd_processes(avd_name: &str, avd_dir: &Path) {
     }
 }
 
+/// Pick a free localhost gRPC port for an emulator instance (prefers `emu_port + 3000`,
+/// matching Android Emulator's default convention `5554 -> 8554`).
+pub fn choose_grpc_port(emu_port: u16) -> u16 {
+    let preferred = emu_port.saturating_add(3000);
+    if (8554..65535).contains(&preferred) && !port_in_use(preferred) {
+        return preferred;
+    }
+    (8554..=8754)
+        .find(|&p| !port_in_use(p))
+        .unwrap_or(preferred)
+}
+
 /// Read the configured GPU mode from an AVD's `config.ini` so emulator launch explicitly
-/// enables hardware GPU acceleration when configured.
-fn read_gpu_arg(avd_dir: &Path) -> Option<String> {
+/// enables hardware GPU acceleration when configured. When `prefer_host` is true (embedded
+/// `-qt-hide-window` mode), promotes `auto` to `host` so Android 15/16 uses the host GPU
+/// instead of falling back to software SwiftShader/Lavapipe.
+pub fn resolve_gpu_arg(avd_dir: &Path, prefer_host: bool) -> Option<String> {
     let text = fs::read_to_string(avd_dir.join("config.ini")).ok()?;
     let mut enabled = true;
     let mut mode = None;
@@ -334,7 +349,11 @@ fn read_gpu_arg(avd_dir: &Path) -> Option<String> {
     if !enabled {
         return Some("off".into());
     }
-    mode.or_else(|| Some("auto".into()))
+    match mode.as_deref() {
+        None | Some("auto") if prefer_host => Some("host".into()),
+        Some(m) => Some(m.to_string()),
+        None => Some("auto".into()),
+    }
 }
 
 fn is_playstore_avd(avd_dir: &Path) -> bool {
@@ -407,11 +426,29 @@ impl EmulatorStore {
                 cmd.current_dir(emu_dir);
             }
         }
+        // On headless Linux servers with no GUI display server, downgrade `-qt-hide-window`
+        // to `-no-window` so Qt does not fail opening X11/Wayland.
+        #[cfg(target_os = "linux")]
+        let use_qt_hide = opts.hide_qt_window
+            && !opts.headless
+            && (std::env::var_os("DISPLAY").is_some()
+                || std::env::var_os("WAYLAND_DISPLAY").is_some());
+        #[cfg(not(target_os = "linux"))]
+        let use_qt_hide = opts.hide_qt_window && !opts.headless;
+
+        let grpc_port = choose_grpc_port(d.port);
         cmd.args([
             "-avd",
             &d.avd_name,
             "-port",
             &d.port.to_string(),
+            "-grpc",
+            &grpc_port.to_string(),
+            "-grpc-use-token",
+            "-netdelay",
+            "none",
+            "-netspeed",
+            "full",
             "-no-boot-anim",
             "-no-metrics",
             "-no-snapshot-save",
@@ -421,13 +458,24 @@ impl EmulatorStore {
         if opts.writable_system && !is_playstore_avd(avd_dir) {
             cmd.arg("-writable-system");
         }
-        if let Some(gpu) = read_gpu_arg(avd_dir) {
+        if let Some(gpu) = resolve_gpu_arg(avd_dir, use_qt_hide) {
             cmd.args(["-gpu", &gpu]);
         }
         if opts.cold_boot {
             cmd.arg("-no-snapshot-load");
         }
-        if opts.headless {
+        if use_qt_hide {
+            // Android Studio embedded-emulator mode: keeps Host GPU acceleration active
+            // (true 60 FPS via gRPC streamScreenshot) while hiding the stock Qt window.
+            cmd.args([
+                "-qt-hide-window",
+                "-no-audio",
+                "-camera-back",
+                "none",
+                "-camera-front",
+                "none",
+            ]);
+        } else if opts.headless || opts.hide_qt_window {
             cmd.args([
                 "-no-window",
                 "-no-audio",

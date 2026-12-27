@@ -1441,6 +1441,10 @@ export default function App() {
             setSettingsOpen(false);
             if (page === "workspace") go("devices");
           }}
+          onChanged={() => {
+            refreshSdk((n) => n + 1);
+            loadDevices();
+          }}
         />
       )}
     </div>

@@ -86,6 +86,19 @@ fn sdkmanager_bin() -> &'static str {
     "sdkmanager"
 }
 
+/// Standard OS-specific default Android SDK installation directory.
+pub fn default_sdk_dir() -> Option<PathBuf> {
+    let home = dirs::home_dir()?;
+    #[cfg(target_os = "macos")]
+    return Some(home.join("Library/Android/sdk"));
+    #[cfg(target_os = "linux")]
+    return Some(home.join("Android/Sdk"));
+    #[cfg(target_os = "windows")]
+    return Some(home.join("AppData/Local/Android/Sdk"));
+    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    return Some(home.join("Android/Sdk"));
+}
+
 pub fn detect_sdk() -> Option<PathBuf> {
     for var in &["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
         if let Ok(path) = std::env::var(var) {
@@ -99,18 +112,12 @@ pub fn detect_sdk() -> Option<PathBuf> {
             }
         }
     }
-    let home = dirs::home_dir()?;
-    let candidates = [
-        #[cfg(target_os = "macos")]
-        home.join("Library/Android/sdk"),
-        #[cfg(target_os = "linux")]
-        home.join("Android/Sdk"),
-        #[cfg(target_os = "windows")]
-        home.join("AppData/Local/Android/Sdk"),
-    ];
-    for path in &candidates {
-        if get_adb_path(path).is_file() || check_sdk_tools(path).is_ok() || can_repair_tools(path) {
-            return Some(path.clone());
+    if let Some(path) = default_sdk_dir() {
+        if get_adb_path(&path).is_file()
+            || check_sdk_tools(&path).is_ok()
+            || can_repair_tools(&path)
+        {
+            return Some(path);
         }
     }
     None
@@ -372,7 +379,46 @@ pub fn install_system_image(
     sdk_path: &std::path::Path,
     package: &str,
 ) -> Result<(), String> {
-    if package.starts_with("system-images;") {
+    if matches!(
+        package,
+        "cmdline-tools;latest" | "platform-tools" | "emulator"
+    ) {
+        match crate::downloader::install_sdk_tool_fast(app, sdk_path, package) {
+            Ok(true) => return Ok(()),
+            Ok(false) => {
+                if check_sdk_tools(sdk_path).is_err() {
+                    return Err(format!(
+                        "Could not find {package} in the Google Android SDK repository"
+                    ));
+                }
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({
+                        "package": package,
+                        "phase": "fallback",
+                        "line": "Using sdkmanager fallback for this package…"
+                    }),
+                );
+            }
+            Err(e) => {
+                let lower = e.to_lowercase();
+                if lower.contains("cancel")
+                    || lower.contains("insufficient disk space")
+                    || check_sdk_tools(sdk_path).is_err()
+                {
+                    return Err(e);
+                }
+                let _ = app.emit(
+                    "download-progress",
+                    serde_json::json!({
+                        "package": package,
+                        "phase": "fallback",
+                        "line": format!("Fast download error ({e}), falling back to sdkmanager…")
+                    }),
+                );
+            }
+        }
+    } else if package.starts_with("system-images;") {
         match crate::downloader::install_system_image_fast(app, sdk_path, package) {
             Ok(true) => return Ok(()),
             Ok(false) => {

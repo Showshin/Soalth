@@ -44,7 +44,19 @@ import {
   ExternalLink,
 } from "lucide-react";
 import { notify, gb, task, studio, Preferences, parseNumericIni } from "../workspace";
+import { GpuFramePresenter } from "../lib/gpuCanvas";
 import type { Device } from "./DeviceCard";
+
+export type StreamEngine = "gpu" | "h264" | "raw" | "png";
+export type StreamTelemetry = {
+  engine: StreamEngine | null;
+  fps: number | null;
+  idle: boolean;
+  latencyMs: number | null;
+  dims: { w: number; h: number } | null;
+  reconnecting: boolean;
+  live: boolean;
+};
 
 function usePoll<T>(fn: () => Promise<T>, interval: number, deps: unknown[]) {
   const [value, set] = useState<T>();
@@ -81,11 +93,13 @@ export function Screen({
   compact = false,
   detached = false,
   port,
+  onTelemetry,
 }: {
   id: string;
   compact?: boolean;
   detached?: boolean;
   port?: number;
+  onTelemetry?: (t: StreamTelemetry) => void;
 }) {
   const rate = STREAM_FPS;
   const [paused, setPaused] = useState(false);
@@ -97,6 +111,9 @@ export function Screen({
   const [dims, setDims] = useState<{ w: number; h: number } | null>(null);
   const [latencyMs, setLatencyMs] = useState<number | null>(null);
   const [liveFps, setLiveFps] = useState<number | null>(null);
+  const [streamIdle, setStreamIdle] = useState(false);
+  const [engine, setEngine] = useState<StreamEngine | null>(null);
+  const [reconnecting, setReconnecting] = useState(false);
   const [streamReady, setStreamReady] = useState(false);
   const [useFallbackPng, setUseFallbackPng] = useState(false);
   const [streamError, setStreamError] = useState("");
@@ -104,6 +121,8 @@ export function Screen({
 
   const stageRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
+  const onTelemetryRef = useRef(onTelemetry);
+  onTelemetryRef.current = onTelemetry;
   const angle = useRef(0);
   const start = useRef([0, 0]);
   const dragging = useRef(false);
@@ -112,38 +131,75 @@ export function Screen({
   const lastFrame = useRef<string | undefined>(undefined);
   const dimsRef = useRef<{ w: number; h: number } | null>(null);
 
-  // Primary path: hardware-accelerated 60 FPS H.264 stream (scrcpy-server v3.1) decoded on GPU via WebCodecs,
-  // with automatic fallback to SLTH raw stream and PNG polling.
+  // Primary path: Host GPU gRPC 60 FPS (`SLGR`) -> tuned scrcpy v5.2 H.264 (`SLH2`) ->
+  // direct ADB raw (`SLTH`) -> PNG polling fallback, rendered via zero-copy WebGL2 GPU texture.
   useEffect(() => {
     setUseFallbackPng(false);
     setStreamReady(false);
     setStreamError("");
     setLiveFps(null);
+    setLatencyMs(null);
+    setStreamIdle(false);
+    setEngine(null);
+    setReconnecting(false);
   }, [id]);
 
   useEffect(() => {
     if (paused || useFallbackPng) return;
     let cancelled = false;
-    const abort = new AbortController();
+    let activeAbort: AbortController | null = null;
     const decoderBox: { current: VideoDecoder | null } = { current: null };
-    let pendingFrame: VideoFrame | null = null;
+    let presenter: GpuFramePresenter | null = null;
+    let presenterCanvas: HTMLCanvasElement | null = null;
+
+    let pendingVf: VideoFrame | null = null;
+    let pendingVfLatency = 0;
+    let pendingRgba: {
+      natW: number;
+      natH: number;
+      dispW: number;
+      dispH: number;
+      arrivedAt: number;
+      engine: StreamEngine;
+      byteLen: number;
+    } | null = null;
+    let stagingPixels = new Uint8Array(0);
     let rafId = 0;
 
-    const clearPendingFrame = () => {
+    // Rolling 1-second frame arrival timestamps for accurate FPS without idle-gap distortion.
+    const frameTimes: number[] = [];
+    let lastFrameAt = 0;
+    let emaLatency = 0;
+    let readyNotified = false;
+    let currentEngine: StreamEngine | null = null;
+
+    const getPresenter = (): GpuFramePresenter | null => {
+      const canvas = canvasRef.current;
+      if (!canvas) return null;
+      if (!presenter || presenterCanvas !== canvas) {
+        if (presenter) presenter.dispose();
+        presenter = new GpuFramePresenter(canvas);
+        presenterCanvas = canvas;
+      }
+      return presenter;
+    };
+
+    const clearPending = () => {
       if (rafId) {
         cancelAnimationFrame(rafId);
         rafId = 0;
       }
-      if (pendingFrame) {
+      if (pendingVf) {
         try {
-          pendingFrame.close();
+          pendingVf.close();
         } catch {}
-        pendingFrame = null;
+        pendingVf = null;
       }
+      pendingRgba = null;
     };
 
     const closeDecoder = () => {
-      clearPendingFrame();
+      clearPending();
       try {
         if (decoderBox.current && decoderBox.current.state !== "closed") {
           decoderBox.current.close();
@@ -151,6 +207,110 @@ export function Screen({
       } catch {}
       decoderBox.current = null;
     };
+
+    const recordPresentedFrame = (now: number, sampleLatencyMs: number, eng: StreamEngine) => {
+      frameTimes.push(now);
+      lastFrameAt = now;
+      if (sampleLatencyMs > 0) {
+        emaLatency =
+          emaLatency === 0
+            ? sampleLatencyMs
+            : emaLatency * 0.72 + sampleLatencyMs * 0.28;
+      }
+      if (currentEngine !== eng) {
+        currentEngine = eng;
+        setEngine(eng);
+      }
+      if (!readyNotified) {
+        readyNotified = true;
+        setStreamReady(true);
+        setStreamError("");
+        setReconnecting(false);
+        if (emaLatency > 0) setLatencyMs(Math.max(1, Math.round(emaLatency)));
+      }
+    };
+
+    const paintOnVsync = () => {
+      rafId = 0;
+      if (cancelled) {
+        clearPending();
+        return;
+      }
+      const p = getPresenter();
+
+      if (pendingRgba) {
+        const meta = pendingRgba;
+        pendingRgba = null;
+        if (p) {
+          p.presentRgba(
+            stagingPixels.subarray(0, meta.byteLen),
+            meta.dispW,
+            meta.dispH,
+          );
+        }
+        const now = performance.now();
+        const lat = Math.max(1, Math.min(250, Math.round(now - meta.arrivedAt)));
+        recordPresentedFrame(now, lat, meta.engine);
+        if (
+          meta.natW > 0 &&
+          meta.natH > 0 &&
+          (!dimsRef.current ||
+            dimsRef.current.w !== meta.natW ||
+            dimsRef.current.h !== meta.natH)
+        ) {
+          dimsRef.current = { w: meta.natW, h: meta.natH };
+          setDims({ w: meta.natW, h: meta.natH });
+        }
+      }
+
+      if (pendingVf) {
+        const vf = pendingVf;
+        const lat = pendingVfLatency;
+        pendingVf = null;
+        const dw = vf.displayWidth || vf.codedWidth;
+        const dh = vf.displayHeight || vf.codedHeight;
+        if (p && dw > 0 && dh > 0) {
+          p.presentVideoFrame(vf, dw, dh);
+        }
+        vf.close();
+        const now = performance.now();
+        recordPresentedFrame(now, lat, "h264");
+        if (
+          dw > 0 &&
+          dh > 0 &&
+          (!dimsRef.current ||
+            dimsRef.current.w !== dw ||
+            dimsRef.current.h !== dh)
+        ) {
+          dimsRef.current = { w: dw, h: dh };
+          setDims({ w: dw, h: dh });
+        }
+      }
+    };
+
+    const schedulePaint = () => {
+      if (!rafId) {
+        rafId = requestAnimationFrame(paintOnVsync);
+      }
+    };
+
+    // Prune 1-second sliding window every 250ms so FPS & Idle state update smoothly
+    // with minimal React re-renders (max 4 Hz) even at 60 FPS streaming.
+    const telemetryTimer = window.setInterval(() => {
+      if (cancelled || !readyNotified) return;
+      const now = performance.now();
+      const cutoff = now - 1000;
+      let trim = 0;
+      while (trim < frameTimes.length && frameTimes[trim] < cutoff) trim++;
+      if (trim > 0) frameTimes.splice(0, trim);
+
+      const isIdle = lastFrameAt > 0 && now - lastFrameAt > 750;
+      setStreamIdle(isIdle);
+      setLiveFps(frameTimes.length);
+      if (emaLatency > 0) {
+        setLatencyMs(Math.max(1, Math.round(emaLatency)));
+      }
+    }, 250);
 
     const extractAvcCodec = (spsPps: Uint8Array): string => {
       for (let i = 0; i + 7 < spsPps.length; i++) {
@@ -192,318 +352,292 @@ export function Screen({
       const hasWebCodecs =
         typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
       const maxDim = compact ? 720 : zoomFull ? 2400 : 1200;
-      const codec = hasWebCodecs ? "h264" : "raw";
+      const codec = hasWebCodecs ? "auto" : "raw";
       const streamUrl = `${info.url}/stream/${encodeURIComponent(id)}?codec=${codec}&max=${maxDim}&token=${encodeURIComponent(info.token)}`;
 
-      try {
-        const res = await fetch(streamUrl, { signal: abort.signal });
-        if (!res.ok || !res.body) {
-          if (!cancelled) setUseFallbackPng(true);
-          return;
-        }
-        const reader = res.body.getReader();
-        let buf = new Uint8Array(2 * 1024 * 1024);
-        let bufLen = 0;
-        let imgData: ImageData | null = null;
-        let spsPps: Uint8Array | null = null;
-        let decoderConfigured = false;
-        let needKeyFrame = true;
-        let chunkSeq = 1;
-        const decodeStartMap = new Map<number, number>();
-        let frameCount = 0;
-        let fpsWindowStart = performance.now();
-        let lastRawAt = performance.now();
-        let readyNotified = false;
-        let latestLatency = 0;
-        let cachedCtx: CanvasRenderingContext2D | null = null;
-        let cachedCanvas: HTMLCanvasElement | null = null;
+      let consecutiveFailures = 0;
 
-        const appendChunk = (chunk: Uint8Array) => {
-          const needed = bufLen + chunk.length;
-          if (needed > buf.length) {
-            const next = new Uint8Array(Math.max(needed, buf.length * 2));
-            next.set(buf.subarray(0, bufLen), 0);
-            buf = next;
+      while (!cancelled) {
+        const abort = new AbortController();
+        activeAbort = abort;
+        let receivedAnyPacket = false;
+
+        try {
+          const res = await fetch(streamUrl, { signal: abort.signal });
+          if (!res.ok || !res.body) {
+            throw new Error(`Stream HTTP ${res.status}`);
           }
-          buf.set(chunk, bufLen);
-          bufLen = needed;
-        };
+          const reader = res.body.getReader();
+          let buf = new Uint8Array(4 * 1024 * 1024);
+          let bufHead = 0;
+          let bufTail = 0;
 
-        const consume = (count: number) => {
-          if (count >= bufLen) {
-            bufLen = 0;
-          } else {
-            buf.copyWithin(0, count, bufLen);
-            bufLen -= count;
-          }
-        };
+          let spsPps: Uint8Array | null = null;
+          let decoderConfigured = false;
+          let needKeyFrame = true;
+          let chunkSeq = 1;
+          const decodeStartMap = new Map<number, number>();
 
-        const isPacketMagic = (offset: number) =>
-          buf[offset] === 0x53 &&
-          buf[offset + 1] === 0x4c &&
-          ((buf[offset + 2] === 0x48 && buf[offset + 3] === 0x32) || // "SLH2"
-            (buf[offset + 2] === 0x54 && buf[offset + 3] === 0x48)); // "SLTH"
-
-        const paintPendingFrame = () => {
-          rafId = 0;
-          const vf = pendingFrame;
-          pendingFrame = null;
-          if (!vf) return;
-          if (cancelled) {
-            vf.close();
-            return;
-          }
-          const dw = vf.displayWidth || vf.codedWidth;
-          const dh = vf.displayHeight || vf.codedHeight;
-          const canvas = canvasRef.current;
-          if (canvas && dw > 0 && dh > 0) {
-            if (canvas.width !== dw || canvas.height !== dh) {
-              canvas.width = dw;
-              canvas.height = dh;
+          const appendChunk = (chunk: Uint8Array) => {
+            const avail = bufTail - bufHead;
+            if (avail === 0) {
+              bufHead = 0;
+              bufTail = 0;
             }
-            if (cachedCanvas !== canvas || !cachedCtx) {
-              cachedCanvas = canvas;
-              cachedCtx = canvas.getContext("2d", {
-                alpha: false,
-                desynchronized: true,
+            if (bufTail + chunk.length > buf.length) {
+              if (avail + chunk.length <= buf.length) {
+                buf.copyWithin(0, bufHead, bufTail);
+                bufHead = 0;
+                bufTail = avail;
+              } else {
+                const next = new Uint8Array(
+                  Math.max(avail + chunk.length, buf.length * 2),
+                );
+                if (avail > 0) next.set(buf.subarray(bufHead, bufTail), 0);
+                buf = next;
+                bufHead = 0;
+                bufTail = avail;
+              }
+            }
+            buf.set(chunk, bufTail);
+            bufTail += chunk.length;
+          };
+
+          const isPacketMagic = (o: number) =>
+            buf[o] === 0x53 &&
+            buf[o + 1] === 0x4c &&
+            ((buf[o + 2] === 0x47 && buf[o + 3] === 0x52) || // "SLGR" (Host GPU gRPC)
+              (buf[o + 2] === 0x48 && buf[o + 3] === 0x32) || // "SLH2" (H.264 scrcpy)
+              (buf[o + 2] === 0x54 && buf[o + 3] === 0x48)); // "SLTH" (Raw fallback)
+
+          const ensureH264Decoder = (codecStr: string, w: number, h: number) => {
+            closeDecoder();
+            const dec = new VideoDecoder({
+              output: (vf) => {
+                if (cancelled) {
+                  vf.close();
+                  return;
+                }
+                const sentAt = decodeStartMap.get(vf.timestamp);
+                decodeStartMap.delete(vf.timestamp);
+                const lat =
+                  sentAt !== undefined
+                    ? Math.max(1, Math.min(250, Math.round(performance.now() - sentAt)))
+                    : 1;
+                if (pendingVf) {
+                  try {
+                    pendingVf.close();
+                  } catch {}
+                }
+                pendingVf = vf;
+                pendingVfLatency = lat;
+                schedulePaint();
+              },
+              error: () => {
+                decoderConfigured = false;
+                needKeyFrame = true;
+              },
+            });
+            const baseCfg: VideoDecoderConfig = {
+              codec: codecStr,
+              codedWidth: w,
+              codedHeight: h,
+              optimizeForLatency: true,
+              hardwareAcceleration: "prefer-hardware",
+            };
+            try {
+              dec.configure(baseCfg);
+            } catch {
+              dec.configure({
+                ...baseCfg,
+                hardwareAcceleration: "no-preference",
               });
             }
-            if (cachedCtx) {
-              cachedCtx.drawImage(vf, 0, 0, dw, dh);
-            }
-          }
-          vf.close();
-          if (
-            dw > 0 &&
-            dh > 0 &&
-            (!dimsRef.current ||
-              dimsRef.current.w !== dw ||
-              dimsRef.current.h !== dh)
-          ) {
-            dimsRef.current = { w: dw, h: dh };
-            setDims({ w: dw, h: dh });
-          }
-        };
-
-        const ensureH264Decoder = (codecStr: string, w: number, h: number) => {
-          clearPendingFrame();
-          closeDecoder();
-          const dec = new VideoDecoder({
-            output: (vf) => {
-              if (cancelled) {
-                vf.close();
-                return;
-              }
-              const sentAt = decodeStartMap.get(vf.timestamp);
-              decodeStartMap.delete(vf.timestamp);
-              const now = performance.now();
-              if (sentAt !== undefined) {
-                latestLatency = Math.max(1, Math.round(now - sentAt));
-              }
-              // Coalesce burst frames so only the newest decoded GPU frame blits on vsync.
-              if (pendingFrame) {
-                pendingFrame.close();
-              }
-              pendingFrame = vf;
-              if (!rafId) {
-                rafId = requestAnimationFrame(paintPendingFrame);
-              }
-              if (!readyNotified) {
-                readyNotified = true;
-                setStreamReady(true);
-                setStreamError("");
-                if (latestLatency > 0) setLatencyMs(latestLatency);
-              }
-              frameCount++;
-              if (now - fpsWindowStart >= 500) {
-                setLiveFps(
-                  Math.min(
-                    60,
-                    Math.round((frameCount * 1000) / (now - fpsWindowStart)),
-                  ),
-                );
-                if (latestLatency > 0) setLatencyMs(latestLatency);
-                frameCount = 0;
-                fpsWindowStart = now;
-              }
-            },
-            error: () => {
-              decoderConfigured = false;
-              needKeyFrame = true;
-            },
-          });
-          const baseCfg: VideoDecoderConfig = {
-            codec: codecStr,
-            codedWidth: w,
-            codedHeight: h,
-            optimizeForLatency: true,
-            hardwareAcceleration: "prefer-hardware",
+            decoderBox.current = dec;
+            decoderConfigured = true;
+            needKeyFrame = true;
           };
-          try {
-            dec.configure(baseCfg);
-          } catch {
-            dec.configure({
-              ...baseCfg,
-              hardwareAcceleration: "no-preference",
-            });
-          }
-          decoderBox.current = dec;
-          decoderConfigured = true;
-          needKeyFrame = true;
-        };
 
-        while (!cancelled) {
-          const { value, done } = await reader.read();
-          if (done || !value) break;
-          appendChunk(value);
+          while (!cancelled) {
+            const { value, done } = await reader.read();
+            if (done || !value) break;
+            const chunkArrivedAt = performance.now();
+            appendChunk(value);
 
-          while (bufLen >= 24) {
-            if (!isPacketMagic(0)) {
-              let idx = -1;
-              for (let i = 1; i <= bufLen - 4; i++) {
-                if (isPacketMagic(i)) {
-                  idx = i;
+            let latestRgbaOffset = -1;
+            let latestRgbaMeta: {
+              natW: number;
+              natH: number;
+              dispW: number;
+              dispH: number;
+              payloadLen: number;
+              engine: StreamEngine;
+            } | null = null;
+
+            while (bufTail - bufHead >= 24) {
+              if (!isPacketMagic(bufHead)) {
+                let found = -1;
+                for (let i = bufHead + 1; i <= bufTail - 4; i++) {
+                  if (isPacketMagic(i)) {
+                    found = i;
+                    break;
+                  }
+                }
+                if (found >= 0) {
+                  bufHead = found;
+                } else {
+                  bufHead = Math.max(bufHead, bufTail - 3);
                   break;
                 }
+                if (bufTail - bufHead < 24) break;
               }
-              consume(idx >= 0 ? idx : bufLen);
-              if (bufLen < 24) break;
-            }
-            const isH264 = buf[2] === 0x48 && buf[3] === 0x32;
-            const view = new DataView(buf.buffer, buf.byteOffset, 24);
-            const f1 = view.getUint32(4, true);
-            const f2 = view.getUint32(8, true);
-            const f3 = view.getUint32(12, true);
-            const f4 = view.getUint32(16, true);
-            const payloadLen = view.getUint32(20, true);
-            const totalLen = 24 + payloadLen;
-            if (bufLen < totalLen) break;
 
-            if (isH264 && hasWebCodecs) {
-              const videoW = f1;
-              const videoH = f2;
-              const flags = f3;
-              const isConfig = (flags & 1) !== 0;
-              const isKey = (flags & 2) !== 0;
-              const payload = buf.subarray(24, totalLen);
+              const b2 = buf[bufHead + 2];
+              const b3 = buf[bufHead + 3];
+              const isH264 = b2 === 0x48 && b3 === 0x32;
+              const isGrpc = b2 === 0x47 && b3 === 0x52;
 
-              if (isConfig) {
-                spsPps = new Uint8Array(payload);
-                const codecStr = extractAvcCodec(spsPps);
-                try {
-                  ensureH264Decoder(codecStr, videoW, videoH);
-                } catch {
-                  decoderConfigured = false;
-                }
-              } else if (
-                decoderConfigured &&
-                decoderBox.current &&
-                decoderBox.current.state === "configured"
-              ) {
-                if (!needKeyFrame || isKey) {
-                  let chunkData: Uint8Array;
-                  if (isKey && spsPps) {
-                    chunkData = new Uint8Array(spsPps.length + payload.length);
-                    chunkData.set(spsPps, 0);
-                    chunkData.set(payload, spsPps.length);
-                  } else {
-                    chunkData = new Uint8Array(payload);
-                  }
-                  const ts = chunkSeq++ * 16666;
-                  if (decodeStartMap.size > 120) decodeStartMap.clear();
-                  decodeStartMap.set(ts, performance.now());
+              const view = new DataView(buf.buffer, buf.byteOffset + bufHead, 24);
+              const f1 = view.getUint32(4, true);
+              const f2 = view.getUint32(8, true);
+              const f3 = view.getUint32(12, true);
+              const f4 = view.getUint32(16, true);
+              const payloadLen = view.getUint32(20, true);
+              const totalLen = 24 + payloadLen;
+              if (bufTail - bufHead < totalLen) break;
+
+              receivedAnyPacket = true;
+              consecutiveFailures = 0;
+
+              if (isH264 && hasWebCodecs) {
+                const videoW = f1;
+                const videoH = f2;
+                const flags = f3;
+                const isConfig = (flags & 1) !== 0;
+                const isKey = (flags & 2) !== 0;
+                const payload = buf.subarray(bufHead + 24, bufHead + totalLen);
+
+                if (isConfig) {
+                  spsPps = new Uint8Array(payload);
+                  const codecStr = extractAvcCodec(spsPps);
                   try {
-                    decoderBox.current.decode(
-                      new EncodedVideoChunk({
-                        type: isKey ? "key" : "delta",
-                        timestamp: ts,
-                        data: chunkData,
-                      }),
-                    );
-                    if (isKey) needKeyFrame = false;
+                    ensureH264Decoder(codecStr, videoW, videoH);
                   } catch {
+                    decoderConfigured = false;
+                  }
+                } else if (
+                  decoderConfigured &&
+                  decoderBox.current &&
+                  decoderBox.current.state === "configured"
+                ) {
+                  // Backlog guard: drop queued delta frames if decoder falls >2 frames behind
+                  // so latency stays low instead of accumulating 267ms+ stalls.
+                  if (decoderBox.current.decodeQueueSize > 2 && !isKey) {
                     needKeyFrame = true;
                   }
-                }
-              }
-              consume(totalLen);
-            } else {
-              // Raw RGBA fallback packet ("SLTH")
-              const natW = f1;
-              const natH = f2;
-              const dispW = f3;
-              const dispH = f4;
-              const hasNewer =
-                bufLen >= totalLen + 24 && isPacketMagic(totalLen);
-              if (!hasNewer) {
-                const canvas = canvasRef.current;
-                if (
-                  canvas &&
-                  dispW > 0 &&
-                  dispH > 0 &&
-                  payloadLen === dispW * dispH * 4
-                ) {
-                  if (canvas.width !== dispW || canvas.height !== dispH) {
-                    canvas.width = dispW;
-                    canvas.height = dispH;
-                    imgData = null;
-                  }
-                  const ctx = canvas.getContext("2d", { alpha: false });
-                  if (ctx) {
-                    if (
-                      !imgData ||
-                      imgData.width !== dispW ||
-                      imgData.height !== dispH
-                    ) {
-                      imgData = ctx.createImageData(dispW, dispH);
+                  if (!needKeyFrame || isKey) {
+                    let chunkData: Uint8Array;
+                    if (isKey && spsPps) {
+                      chunkData = new Uint8Array(spsPps.length + payload.length);
+                      chunkData.set(spsPps, 0);
+                      chunkData.set(payload, spsPps.length);
+                    } else {
+                      chunkData = new Uint8Array(payload);
                     }
-                    imgData.data.set(buf.subarray(24, totalLen));
-                    ctx.putImageData(imgData, 0, 0);
+                    const ts = chunkSeq++ * 16666;
+                    if (decodeStartMap.size > 64) decodeStartMap.clear();
+                    decodeStartMap.set(ts, chunkArrivedAt);
+                    try {
+                      decoderBox.current.decode(
+                        new EncodedVideoChunk({
+                          type: isKey ? "key" : "delta",
+                          timestamp: ts,
+                          data: chunkData,
+                        }),
+                      );
+                      if (isKey) needKeyFrame = false;
+                    } catch {
+                      needKeyFrame = true;
+                    }
                   }
                 }
-                if (
-                  !dimsRef.current ||
-                  dimsRef.current.w !== natW ||
-                  dimsRef.current.h !== natH
-                ) {
-                  dimsRef.current = { w: natW, h: natH };
-                  setDims({ w: natW, h: natH });
-                }
-                const now = performance.now();
-                setLatencyMs(Math.round(now - lastRawAt));
-                lastRawAt = now;
-                setStreamReady(true);
-                setStreamError("");
-                frameCount++;
-                if (now - fpsWindowStart >= 1000) {
-                  setLiveFps(
-                    Math.round((frameCount * 1000) / (now - fpsWindowStart)),
-                  );
-                  frameCount = 0;
-                  fpsWindowStart = now;
+              } else {
+                // Uncompressed RGBA frame ("SLGR" Host GPU gRPC or "SLTH" raw fallback).
+                // Keep only the latest complete frame in this TCP burst for 1-frame max latency.
+                const expectedBytes = f3 * f4 * 4;
+                if (f3 > 0 && f4 > 0 && payloadLen === expectedBytes) {
+                  latestRgbaOffset = bufHead + 24;
+                  latestRgbaMeta = {
+                    natW: f1,
+                    natH: f2,
+                    dispW: f3,
+                    dispH: f4,
+                    payloadLen,
+                    engine: isGrpc ? "gpu" : "raw",
+                  };
                 }
               }
-              consume(totalLen);
+
+              bufHead += totalLen;
+            }
+
+            if (latestRgbaMeta && latestRgbaOffset >= 0) {
+              if (stagingPixels.length < latestRgbaMeta.payloadLen) {
+                stagingPixels = new Uint8Array(latestRgbaMeta.payloadLen);
+              }
+              stagingPixels.set(
+                buf.subarray(
+                  latestRgbaOffset,
+                  latestRgbaOffset + latestRgbaMeta.payloadLen,
+                ),
+                0,
+              );
+              pendingRgba = {
+                natW: latestRgbaMeta.natW,
+                natH: latestRgbaMeta.natH,
+                dispW: latestRgbaMeta.dispW,
+                dispH: latestRgbaMeta.dispH,
+                arrivedAt: chunkArrivedAt,
+                engine: latestRgbaMeta.engine,
+                byteLen: latestRgbaMeta.payloadLen,
+              };
+              schedulePaint();
+            }
+
+            if (bufHead === bufTail) {
+              bufHead = 0;
+              bufTail = 0;
             }
           }
+        } catch (e) {
+          if (cancelled || abort.signal.aborted) break;
+          if (!readyNotified) setStreamError(String(e));
+        } finally {
+          closeDecoder();
         }
-        closeDecoder();
-        if (!cancelled) {
+
+        if (cancelled) break;
+        consecutiveFailures = receivedAnyPacket ? 1 : consecutiveFailures + 1;
+        if (!readyNotified && consecutiveFailures >= 4) {
           setUseFallbackPng(true);
+          break;
         }
-      } catch (e) {
-        closeDecoder();
-        if (!cancelled && !abort.signal.aborted) {
-          setStreamError(String(e));
-          setUseFallbackPng(true);
-        }
+        setReconnecting(true);
+        const backoff = Math.min(2000, 250 * Math.pow(2, Math.min(consecutiveFailures - 1, 3)));
+        await new Promise((r) => window.setTimeout(r, backoff));
       }
     })();
 
     return () => {
       cancelled = true;
-      abort.abort();
+      window.clearInterval(telemetryTimer);
+      if (activeAbort) activeAbort.abort();
       closeDecoder();
+      if (presenter) {
+        presenter.dispose();
+        presenter = null;
+        presenterCanvas = null;
+      }
     };
   }, [id, rate, paused, compact, zoomFull, useFallbackPng]);
 
@@ -513,7 +647,7 @@ export function Screen({
       if (!useFallbackPng) return undefined as unknown as string;
       const t0 = performance.now();
       const f = await studio<string>("frame", id);
-      setLatencyMs(Math.round(performance.now() - t0));
+      setLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
       return f;
     },
     paused || !useFallbackPng ? 0 : Math.max(16, Math.round(1000 / rate)),
@@ -526,6 +660,18 @@ export function Screen({
     : undefined;
   const isLive = useFallbackPng ? !!frame : streamReady;
   const error = useFallbackPng ? pngError : streamError;
+
+  useEffect(() => {
+    onTelemetryRef.current?.({
+      engine: useFallbackPng ? "png" : engine,
+      fps: liveFps,
+      idle: streamIdle,
+      latencyMs,
+      dims,
+      reconnecting,
+      live: isLive && !paused,
+    });
+  }, [engine, useFallbackPng, liveFps, streamIdle, latencyMs, dims, reconnecting, isLive, paused]);
 
   const sendInput = (cmd: string) =>
     studio("input", id, cmd).catch((e) => notify(e, "error"));
@@ -741,18 +887,40 @@ export function Screen({
         <div className="disp-bar">
           <div className="disp-bar-left">
             <span
-              className={`disp-live-pill ${paused ? "paused" : isLive ? "live" : ""}`}
+              className={`disp-live-pill ${paused ? "paused" : reconnecting ? "paused" : isLive ? "live" : ""}`}
             >
               <span className="disp-live-dot" />
-              {paused ? "PAUSED" : isLive ? "LIVE" : "CONNECTING"}
+              {paused
+                ? "PAUSED"
+                : reconnecting
+                  ? "RECONNECTING"
+                  : isLive
+                    ? "LIVE"
+                    : "CONNECTING"}
             </span>
+            {engine && !paused && isLive && (
+              <span
+                className={`disp-meta-chip disp-engine-chip ${engine === "gpu" ? "gpu" : ""}`}
+                title={
+                  engine === "gpu"
+                    ? "Host GPU direct gRPC stream (zero guest encoding)"
+                    : engine === "h264"
+                      ? "scrcpy v5.2 H.264 stream"
+                      : "Raw framebuffer fallback"
+                }
+              >
+                {engine === "gpu" ? "GPU" : engine === "h264" ? "H264" : "RAW"}
+              </span>
+            )}
             {dims && (
               <span className="disp-meta-chip">
                 {dims.w} × {dims.h} · {orientation}
               </span>
             )}
             {liveFps !== null && !paused && isLive && (
-              <span className="disp-meta-chip">{liveFps} FPS</span>
+              <span className="disp-meta-chip">
+                {streamIdle ? "Idle" : `${liveFps} FPS`}
+              </span>
             )}
             {latencyMs !== null && !paused && isLive && (
               <span className="disp-meta-chip">{latencyMs} ms</span>
@@ -1091,7 +1259,7 @@ export function Metrics({ id }: { id: string }) {
       series.current = [...series.current.slice(-31), d.cpu ?? 0];
       return d;
     },
-    3500,
+    4000,
     [id],
   );
   const ramPct =
@@ -1660,6 +1828,21 @@ export function Library({
       );
   };
 
+  const installSdk = async () => {
+    const dest =
+      info?.sdkPath || info?.defaultSdkPath || "default Android SDK folder";
+    if (
+      await confirm(
+        `Download and install Android SDK (command-line tools, platform-tools, emulator) to:\n${dest}\n\nAccept the Android SDK license terms?`,
+      )
+    ) {
+      await run(
+        studio("install_sdk", "", info?.sdkPath ? { path: info.sdkPath } : {}),
+        "Installing Android SDK…",
+      );
+    }
+  };
+
   type McpClient =
     | "claude-code"
     | "codex"
@@ -1805,20 +1988,40 @@ export function Library({
       {info && !sdkAllReady && (
         <aside className="ws-setup-banner">
           <div className="ws-setup-head">
-            <AlertTriangle size={16} />
-            <div>
-              <strong>Android SDK setup required</strong>
-              <span>Complete these steps to provision and launch virtual devices.</span>
+            <div className="ws-setup-head-main">
+              <AlertTriangle size={16} />
+              <div>
+                <strong>Android SDK setup required</strong>
+                <span>
+                  Install the Android SDK automatically or configure an existing
+                  folder to launch virtual devices.
+                </span>
+              </div>
             </div>
+            <button
+              type="button"
+              className="btn-primary btn-sm ws-setup-cta"
+              disabled={!!progress}
+              onClick={installSdk}
+            >
+              <Download size={13} />
+              Install Android SDK
+            </button>
           </div>
           <div className="ws-setup-steps">
             <div className={`ws-step ${info.sdk ? "done" : ""}`}>
               <span className="ws-step-num">01</span>
-              <span>Select an SDK folder with command-line tools in Settings.</span>
+              <span>
+                Click Install Android SDK above, or select an existing SDK
+                folder in Settings.
+              </span>
             </div>
             <div className={`ws-step ${info.adb && info.emulator ? "done" : ""}`}>
               <span className="ws-step-num">02</span>
-              <span>Install platform-tools and emulator below.</span>
+              <span>
+                Command-line tools, platform-tools, and emulator install
+                automatically.
+              </span>
             </div>
             <div className="ws-step">
               <span className="ws-step-num">03</span>
@@ -1953,11 +2156,21 @@ export function Library({
                 </div>
 
                 <div className="ws-action-row">
+                  {!info.sdk && (
+                    <button
+                      className="btn-secondary btn-sm"
+                      disabled={!!progress}
+                      onClick={() => install("cmdline-tools;latest")}
+                    >
+                      <Download size={13} />
+                      {"Install cmdline-tools"}
+                    </button>
+                  )}
                   {["platform-tools", "emulator"].map((pkg, i) => (
                     <button
                       key={pkg}
                       className="btn-secondary btn-sm"
-                      disabled={!info.sdk || !!progress}
+                      disabled={!!progress}
                       onClick={() => install(pkg)}
                     >
                       {info[i ? "emulator" : "adb"] ? (
