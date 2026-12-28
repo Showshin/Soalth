@@ -51,9 +51,7 @@
     },
     "windows": {
       "wix": {
-        "language": "en-US",
-        "bannerPath": "icons/wix-banner.bmp",
-        "dialogImagePath": "icons/wix-dialog.bmp"
+        "language": "en-US"
       }
     }
   }
