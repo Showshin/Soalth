@@ -568,10 +568,10 @@ test("standalone detached Android Display Window (?window=display) renders custo
   // Direct keyboard typing in detached window forwards uppercase and real Shift+digit symbols
   await page.keyboard.press("Shift+A");
   await page.keyboard.down("Shift");
-  await page.keyboard.press("2");
+  await page.keyboard.press("Digit2");
   await page.keyboard.up("Shift");
   await page.keyboard.down("Shift");
-  await page.keyboard.press("1");
+  await page.keyboard.press("Digit1");
   await page.keyboard.up("Shift");
   await page.keyboard.press("Space");
 
