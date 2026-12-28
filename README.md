@@ -9,17 +9,8 @@ Built with **Rust**, **Tauri 2**, and **React** — engineered for 60 FPS GPU di
 
 <p>
   <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/v/release/Showshin/Soalth?style=for-the-badge&label=Release&labelColor=18181b&color=e85d3a" alt="Latest Release" /></a>
-  <a href="https://github.com/Showshin/Soalth/releases"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/total?style=for-the-badge&label=Total%20Downloads&labelColor=18181b&color=27272a" alt="Total Downloads" /></a>
-  <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/latest/total?style=for-the-badge&label=Latest%20Downloads&labelColor=18181b&color=27272a" alt="Latest Release Downloads" /></a>
-  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
-</p>
-
-<p>
-  <a href="https://github.com/Showshin/Soalth/stargazers"><img src="https://img.shields.io/github/stars/Showshin/Soalth?style=for-the-badge&label=Stars&labelColor=18181b&color=27272a" alt="GitHub Stars" /></a>
-  <a href="https://github.com/Showshin/Soalth/network/members"><img src="https://img.shields.io/github/forks/Showshin/Soalth?style=for-the-badge&label=Forks&labelColor=18181b&color=27272a" alt="GitHub Forks" /></a>
-  <a href="https://github.com/Showshin/Soalth/issues"><img src="https://img.shields.io/github/issues/Showshin/Soalth?style=for-the-badge&label=Issues&labelColor=18181b&color=27272a" alt="Open Issues" /></a>
-  <a href="https://github.com/Showshin/Soalth/commits/main"><img src="https://img.shields.io/github/last-commit/Showshin/Soalth?style=for-the-badge&label=Updated&labelColor=18181b&color=27272a" alt="Last Commit" /></a>
-  <a href="LICENSE"><img src="https://img.shields.io/badge/License-GPL--3.0-27272a?style=for-the-badge&labelColor=18181b" alt="GPL-3.0 License" /></a>
+  <a href="https://github.com/Showshin/Soalth/releases"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=27272a" alt="Total Downloads" /></a>
+  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?branch=v1.2.1&style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
 </p>
 
 <p>
