@@ -164,17 +164,37 @@ pub fn compute_popup_bounds(
 
 fn active_work_area(app: &tauri::AppHandle) -> Option<(i32, i32, u32, u32, f64, Option<i32>)> {
     let main_win = app.get_webview_window("main");
-    let monitor = main_win
-        .as_ref()
-        .and_then(|w| w.current_monitor().ok().flatten())
-        .or_else(|| app.primary_monitor().ok().flatten())?;
+    let main_usable = main_win.as_ref().is_some_and(|w| {
+        let minimized = w.is_minimized().unwrap_or(false);
+        let visible = w.is_visible().unwrap_or(true);
+        let pos_ok = w
+            .outer_position()
+            .ok()
+            .is_some_and(|p| p.x > -10_000 && p.y > -10_000);
+        !minimized && visible && pos_ok
+    });
+    let monitor = if main_usable {
+        main_win
+            .as_ref()
+            .and_then(|w| w.current_monitor().ok().flatten())
+            .or_else(|| app.primary_monitor().ok().flatten())?
+    } else {
+        app.primary_monitor().ok().flatten()?
+    };
     let wa = monitor.work_area();
     let scale = monitor.scale_factor();
-    let main_right = main_win.as_ref().and_then(|w| {
-        let pos = w.outer_position().ok()?;
-        let sz = w.outer_size().ok()?;
-        Some(pos.x.saturating_add(sz.width as i32))
-    });
+    let main_right = if main_usable {
+        main_win.as_ref().and_then(|w| {
+            let pos = w.outer_position().ok()?;
+            let sz = w.outer_size().ok()?;
+            if pos.x <= -10_000 || pos.y <= -10_000 || sz.width == 0 {
+                return None;
+            }
+            Some(pos.x.saturating_add(sz.width as i32))
+        })
+    } else {
+        None
+    };
     Some((
         wa.position.x,
         wa.position.y,
@@ -183,6 +203,55 @@ fn active_work_area(app: &tauri::AppHandle) -> Option<(i32, i32, u32, u32, f64, 
         scale,
         main_right,
     ))
+}
+
+fn clamp_popup_window_to_screen(
+    app: &tauri::AppHandle,
+    win: &tauri::WebviewWindow,
+    stagger_idx: usize,
+    force_reposition: bool,
+) {
+    let fallback = active_work_area(app);
+    let monitor_wa = win
+        .current_monitor()
+        .ok()
+        .flatten()
+        .map(|m| {
+            let wa = m.work_area();
+            (
+                wa.position.x,
+                wa.position.y,
+                wa.size.width,
+                wa.size.height,
+                m.scale_factor(),
+                fallback.and_then(|f| f.5),
+            )
+        })
+        .or(fallback);
+    let Some((wa_x, wa_y, wa_w, wa_h, scale, main_right)) = monitor_wa else {
+        let _ = win.center();
+        return;
+    };
+    let out_of_bounds = win
+        .outer_position()
+        .ok()
+        .zip(win.outer_size().ok())
+        .is_none_or(|(p, sz)| {
+            p.y < wa_y
+                || p.x < wa_x.saturating_sub((sz.width / 2) as i32)
+                || p.x > wa_x.saturating_add(wa_w as i32).saturating_sub(80)
+                || p.y > wa_y.saturating_add(wa_h as i32).saturating_sub(80)
+                || sz.height > wa_h
+                || sz.width > wa_w
+        });
+    if force_reposition || out_of_bounds {
+        let (x, y, w, h) =
+            compute_popup_bounds(wa_x, wa_y, wa_w, wa_h, scale, main_right, stagger_idx);
+        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(w, h)));
+        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
+            x, y,
+        )));
+    }
 }
 
 pub fn open_display_window_for(
@@ -194,29 +263,9 @@ pub fn open_display_window_for(
     let label = display_window_label(id);
     if let Some(existing) = app.get_webview_window(&label) {
         let _ = existing.unminimize();
-        // If an existing frameless popup ever drifted above the top edge or off-screen, clamp it back.
-        if let Some((wa_x, wa_y, wa_w, wa_h, scale, main_right)) = active_work_area(app) {
-            let needs_clamp = existing
-                .outer_position()
-                .ok()
-                .zip(existing.outer_size().ok())
-                .is_none_or(|(p, sz)| {
-                    p.y < wa_y
-                        || p.x < wa_x.saturating_sub((sz.width / 2) as i32)
-                        || p.x > wa_x.saturating_add(wa_w as i32).saturating_sub(80)
-                        || p.y > wa_y.saturating_add(wa_h as i32).saturating_sub(80)
-                        || sz.height > wa_h
-                });
-            if needs_clamp {
-                let (x, y, w, h) =
-                    compute_popup_bounds(wa_x, wa_y, wa_w, wa_h, scale, main_right, 0);
-                let _ = existing.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(w, h)));
-                let _ = existing.set_position(tauri::Position::Physical(
-                    tauri::PhysicalPosition::new(x, y),
-                ));
-            }
-        }
+        clamp_popup_window_to_screen(app, &existing, 0, false);
         let _ = existing.show();
+        clamp_popup_window_to_screen(app, &existing, 0, false);
         let _ = existing.set_focus();
         return Ok(());
     }
@@ -260,18 +309,30 @@ pub fn open_display_window_for(
     }
     let win = builder.build().map_err(error)?;
 
-    // Apply exact physical size & position AFTER HWND creation so Windows multi-DPI scaling
-    // never shifts the frameless titlebar off the top of the monitor.
-    if let Some((_, (px, py, pw, ph))) = bounds {
-        let _ = win.set_size(tauri::Size::Physical(tauri::PhysicalSize::new(pw, ph)));
-        let _ = win.set_position(tauri::Position::Physical(tauri::PhysicalPosition::new(
-            px, py,
-        )));
-    } else {
-        let _ = win.center();
-    }
+    // Apply exact physical size & position both BEFORE and AFTER show() so Windows
+    // multi-DPI reveal / WM_DPICHANGED never shifts the frameless titlebar above the monitor top.
+    clamp_popup_window_to_screen(app, &win, open_displays, true);
     let _ = win.show();
+    clamp_popup_window_to_screen(app, &win, open_displays, false);
     let _ = win.set_focus();
+
+    // Guard for 1.5s after spawn against delayed Windows DPI / DWM placement shifts.
+    let created_at = std::time::Instant::now();
+    let app_guard = app.clone();
+    let win_guard = win.clone();
+    win.on_window_event(move |ev| {
+        if created_at.elapsed() > std::time::Duration::from_millis(1500) {
+            return;
+        }
+        if matches!(
+            ev,
+            tauri::WindowEvent::Moved(_)
+                | tauri::WindowEvent::Resized(_)
+                | tauri::WindowEvent::ScaleFactorChanged { .. }
+        ) {
+            clamp_popup_window_to_screen(&app_guard, &win_guard, open_displays, false);
+        }
+    });
     Ok(())
 }
 
@@ -552,6 +613,17 @@ fn run(s: &std::sync::Arc<AppState>, op: &str, id: &str, v: V) -> Res<V> {
         }
         "clean_uninstall" => {
             return crate::uninstaller::execute(s, &v);
+        }
+        "external_emulators" => {
+            return Ok(json!(s.discover_external_avds()));
+        }
+        "stop_external" => {
+            let port = v["port"]
+                .as_u64()
+                .and_then(|p| u16::try_from(p).ok())
+                .ok_or("Missing emulator port")?;
+            s.stop_external_emulator(port)?;
+            return Ok(json!({ "stopped": port }));
         }
         _ => {}
     }

@@ -32,6 +32,7 @@ const PRIMARY_SYSIMG_FEEDS: &[&str] = &[
 pub struct RemotePackageInfo {
     pub path: String,
     pub api_level: u8,
+    pub api_id: String,
     pub tag: String,
     pub tag_display: String,
     pub abi: String,
@@ -42,6 +43,66 @@ pub struct RemotePackageInfo {
     pub sha1: Option<String>,
     pub license_ref: String,
     pub channel_ref: String,
+}
+
+/// Parse an Android SDK system-image API segment such as `android-36`, `android-36.1`,
+/// `android-37.0`, `android-37.2`, or `android-38.0-beta2` into `(major_api_level, api_id)`.
+/// Rejects unsafe path chars and non-numeric codenames.
+pub fn parse_api_segment(seg: &str) -> Option<(u8, String)> {
+    let raw = seg.strip_prefix("android-")?;
+    if raw.is_empty()
+        || raw.len() > 32
+        || raw.contains("..")
+        || !raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return None;
+    }
+    let major_end = raw.find(|c: char| !c.is_ascii_digit()).unwrap_or(raw.len());
+    if major_end == 0 {
+        return None;
+    }
+    let major: u8 = raw[..major_end].parse().ok()?;
+    if major == 0 {
+        return None;
+    }
+    Some((major, raw.to_string()))
+}
+
+/// Semantic sort key for Android API IDs: `(major, minor, stability_rank, prerelease_num)`.
+/// Stability rank: `2` = release (`37.2`, `37.0`, `36`), `1` = beta/rc (`38.0-beta2`), `0` = ext/other.
+pub fn api_id_sort_key(api_id: &str) -> (u8, u16, u8, u16) {
+    let major_end = api_id
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(api_id.len());
+    let major = api_id[..major_end].parse::<u8>().unwrap_or(0);
+    let rest = &api_id[major_end..];
+    let (minor, suffix) = if let Some(after_dot) = rest.strip_prefix('.') {
+        let minor_end = after_dot
+            .find(|c: char| !c.is_ascii_digit())
+            .unwrap_or(after_dot.len());
+        let m = after_dot[..minor_end].parse::<u16>().unwrap_or(0);
+        (m, &after_dot[minor_end..])
+    } else {
+        (0, rest)
+    };
+    if suffix.is_empty() {
+        (major, minor, 2, 0)
+    } else if let Some(b) = suffix.strip_prefix("-beta") {
+        (major, minor, 1, b.parse::<u16>().unwrap_or(0))
+    } else if let Some(r) = suffix.strip_prefix("-rc") {
+        (major, minor, 1, 100 + r.parse::<u16>().unwrap_or(0))
+    } else {
+        (major, minor, 0, 0)
+    }
+}
+
+/// Returns `(base_major_minor, beta_number)` if `api_id` is a `-betaN` prerelease.
+fn split_beta_api(api_id: &str) -> Option<(&str, u16)> {
+    let (base, num) = api_id.rsplit_once("-beta")?;
+    let n = num.parse::<u16>().ok()?;
+    Some((base, n))
 }
 
 #[allow(deprecated)]
@@ -85,9 +146,11 @@ fn host_os_tag() -> &'static str {
 
 fn feed_for_tag(tag: &str) -> Option<&'static str> {
     match tag {
-        "google_apis" => Some("sys-img/google_apis/sys-img2-3.xml"),
-        "google_apis_playstore" => Some("sys-img/google_apis_playstore/sys-img2-3.xml"),
-        "default" => Some("sys-img/android/sys-img2-3.xml"),
+        "google_apis" | "google_apis_ps16k" => Some("sys-img/google_apis/sys-img2-3.xml"),
+        "google_apis_playstore" | "google_apis_playstore_ps16k" => {
+            Some("sys-img/google_apis_playstore/sys-img2-3.xml")
+        }
+        "default" | "default_ps16k" => Some("sys-img/android/sys-img2-3.xml"),
         "google_atd" => Some("sys-img/google_atd/sys-img2-3.xml"),
         "aosp_atd" => Some("sys-img/aosp_atd/sys-img2-3.xml"),
         "android-tv" => Some("sys-img/android-tv/sys-img2-3.xml"),
@@ -299,13 +362,14 @@ impl PkgBuilder {
         if segs.len() < 4 {
             return None;
         }
-        let api_level: u8 = segs[1].strip_prefix("android-")?.parse().ok()?;
+        let (api_level, api_id) = parse_api_segment(segs[1])?;
         let tag = segs[2].to_string();
         let abi = segs[3].to_string();
         let arch = self.archive?;
         Some(RemotePackageInfo {
             path: self.path,
             api_level,
+            api_id,
             tag_display: if self.tag_display.is_empty() {
                 tag.clone()
             } else {
@@ -403,34 +467,70 @@ pub fn fetch_available_images_fast(sdk_path: &Path) -> Result<Vec<SystemImage>, 
         });
         let results = futures::future::join_all(futs).await;
 
-        let mut images = Vec::new();
+        let mut all_pkgs: Vec<RemotePackageInfo> = Vec::new();
         let mut fetched_any = false;
         for batch in results.into_iter().flatten() {
             fetched_any = true;
             for pkg in batch {
-                // Only show stable channel packages in default list (matching sdkmanager).
                 if pkg.channel_ref != "channel-0" {
                     continue;
                 }
-                let installed = sdk_path
-                    .join("system-images")
-                    .join(format!("android-{}", pkg.api_level))
-                    .join(&pkg.tag)
-                    .join(&pkg.abi)
-                    .join("source.properties")
-                    .is_file();
-                images.push(SystemImage {
-                    api_level: pkg.api_level,
-                    abi: pkg.abi,
-                    tag: pkg.tag,
-                    description: pkg.display_name,
-                    installed,
-                });
+                all_pkgs.push(pkg);
             }
         }
 
         if !fetched_any {
             return Err("Could not reach Google Android SDK repository".into());
+        }
+
+        // Track released stable base versions (e.g. "37.2") and highest beta number per base (e.g. "38.0" -> 2)
+        // so we surface clean releases (37.2, 37.1, 37.0, 36.1, 36, ...) + only the latest beta of unreleased APIs (38.0-beta2).
+        let mut stable_bases: HashSet<String> = HashSet::new();
+        let mut latest_beta: std::collections::HashMap<String, u16> =
+            std::collections::HashMap::new();
+        for pkg in &all_pkgs {
+            if pkg.api_id.contains("-ext") {
+                continue;
+            }
+            if let Some((base, num)) = split_beta_api(&pkg.api_id) {
+                let entry = latest_beta.entry(base.to_string()).or_insert(0);
+                if num > *entry {
+                    *entry = num;
+                }
+            } else {
+                stable_bases.insert(pkg.api_id.clone());
+            }
+        }
+
+        let mut images = Vec::new();
+        for pkg in all_pkgs {
+            let installed = sdk_path
+                .join("system-images")
+                .join(format!("android-{}", pkg.api_id))
+                .join(&pkg.tag)
+                .join(&pkg.abi)
+                .join("source.properties")
+                .is_file();
+            if !installed {
+                if pkg.api_id.contains("-ext") {
+                    continue;
+                }
+                if let Some((base, num)) = split_beta_api(&pkg.api_id) {
+                    if stable_bases.contains(base)
+                        || latest_beta.get(base).is_some_and(|&max_b| num < max_b)
+                    {
+                        continue;
+                    }
+                }
+            }
+            images.push(SystemImage {
+                api_level: pkg.api_level,
+                api_id: pkg.api_id,
+                abi: pkg.abi,
+                tag: pkg.tag,
+                description: pkg.display_name,
+                installed,
+            });
         }
 
         // Also merge any locally installed custom/other-tag images so nothing disappears.
@@ -439,13 +539,13 @@ pub fn fetch_available_images_fast(sdk_path: &Path) -> Result<Vec<SystemImage>, 
         }
 
         images.sort_by(|a, b| {
-            b.api_level
-                .cmp(&a.api_level)
+            api_id_sort_key(&b.api_id)
+                .cmp(&api_id_sort_key(&a.api_id))
                 .then_with(|| a.abi.cmp(&b.abi))
                 .then_with(|| a.tag.cmp(&b.tag))
                 .then_with(|| b.installed.cmp(&a.installed))
         });
-        images.dedup_by(|a, b| a.api_level == b.api_level && a.abi == b.abi && a.tag == b.tag);
+        images.dedup_by(|a, b| a.api_id == b.api_id && a.abi == b.abi && a.tag == b.tag);
         Ok(images)
     })
 }
@@ -1113,7 +1213,7 @@ pub fn install_system_image_fast(
 
     let target_dir = sdk_path
         .join("system-images")
-        .join(format!("android-{}", info.api_level))
+        .join(format!("android-{}", info.api_id))
         .join(&info.tag)
         .join(&info.abi);
     if target_dir.join("source.properties").is_file() {

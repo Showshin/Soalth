@@ -1,4 +1,10 @@
-import { studio, notify, OperationProgress } from "../workspace";
+import {
+  studio,
+  notify,
+  OperationProgress,
+  androidVersion,
+  tagDisplayName,
+} from "../workspace";
 import { confirm } from "@tauri-apps/plugin-dialog";
 import { useState, useEffect, useMemo, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
@@ -7,11 +13,14 @@ import { Search, Plus, X, Check, RefreshCw } from "lucide-react";
 
 interface SystemImage {
   api_level: number;
+  api_id?: string;
   abi: string;
   tag: string;
   description: string;
   installed: boolean;
 }
+
+const imageApiId = (img: SystemImage) => img.api_id || String(img.api_level);
 
 interface FingerprintProfile {
   name: string;
@@ -90,6 +99,7 @@ export default function CreateWizard({
   });
   const [images, setImages] = useState<SystemImage[]>([]);
   const [apiLevel, setApiLevel] = useState<number | null>(null);
+  const [apiId, setApiId] = useState<string>("");
   const [abi, setAbi] = useState("");
   const [tag, setTag] = useState("");
   const [ramMb, setRamMb] = useState<number>(4096);
@@ -133,6 +143,7 @@ export default function CreateWizard({
     setSelectedProfile("");
     setImages([]);
     setApiLevel(null);
+    setApiId("");
     setAbi("");
     setTag("");
     setLoading(true);
@@ -229,6 +240,7 @@ export default function CreateWizard({
             imgs.find((i) => i.abi === info.abi) ||
             imgs[0];
           setApiLevel(preferred.api_level);
+          setApiId(imageApiId(preferred));
           setAbi(preferred.abi);
           setTag(preferred.tag);
           setRamMb(preferred.api_level >= 33 ? 4096 : 3072);
@@ -268,6 +280,23 @@ export default function CreateWizard({
     );
   }, [profiles, profileQuery]);
 
+  const apiOptions = useMemo(() => {
+    const seen = new Map<
+      string,
+      { id: string; level: number; installed: boolean }
+    >();
+    for (const img of images) {
+      const id = imageApiId(img);
+      const prev = seen.get(id);
+      if (!prev) {
+        seen.set(id, { id, level: img.api_level, installed: img.installed });
+      } else if (img.installed && !prev.installed) {
+        prev.installed = true;
+      }
+    }
+    return [...seen.values()];
+  }, [images]);
+
   const apiLevels = useMemo(() => {
     const levels = [...new Set(images.map((img) => img.api_level))];
     levels.sort((a, b) => b - a);
@@ -275,11 +304,11 @@ export default function CreateWizard({
   }, [images]);
 
   const abis = useMemo(() => {
-    if (apiLevel === null) return [];
+    if (!apiId) return [];
     const list = [
       ...new Set(
         images
-          .filter((img) => img.api_level === apiLevel)
+          .filter((img) => imageApiId(img) === apiId)
           .map((img) => img.abi),
       ),
     ];
@@ -291,38 +320,45 @@ export default function CreateWizard({
       return a.localeCompare(b);
     });
     return list;
-  }, [images, apiLevel, native]);
+  }, [images, apiId, native]);
 
   const tags = useMemo(() => {
-    if (apiLevel === null || !abi) return [];
+    if (!apiId || !abi) return [];
     const list = [
       ...new Set(
         images
-          .filter((img) => img.api_level === apiLevel && img.abi === abi)
+          .filter((img) => imageApiId(img) === apiId && img.abi === abi)
           .map((img) => img.tag),
       ),
     ];
     list.sort((a, b) => {
-      if (a === "google_apis") return -1;
-      if (b === "google_apis") return 1;
-      return a.localeCompare(b);
+      const rank = (t: string) =>
+        t === "google_apis"
+          ? 0
+          : t === "google_apis_playstore"
+            ? 1
+            : t === "google_apis_ps16k"
+              ? 2
+              : t === "google_apis_playstore_ps16k"
+                ? 3
+                : 4;
+      return rank(a) - rank(b) || a.localeCompare(b);
     });
     return list;
-  }, [images, apiLevel, abi]);
+  }, [images, apiId, abi]);
 
   const currentDescription = useMemo(() => {
-    if (apiLevel === null || !abi || !tag) return "";
+    if (!apiId || !abi || !tag) return "";
     const img = images.find(
-      (i) => i.api_level === apiLevel && i.abi === abi && i.tag === tag,
+      (i) => imageApiId(i) === apiId && i.abi === abi && i.tag === tag,
     );
     return img?.description ?? "";
-  }, [images, apiLevel, abi, tag]);
+  }, [images, apiId, abi, tag]);
 
-  const handleApiChange = (level: number) => {
-    setApiLevel(level);
-    setRamMb(level >= 33 ? 4096 : 3072);
+  const handleApiChange = (nextApiId: string) => {
+    setApiId(nextApiId);
     const matching = images
-      .filter((img) => img.api_level === level)
+      .filter((img) => imageApiId(img) === nextApiId)
       .sort((a, b) => {
         const score = (i: SystemImage) =>
           Number(i.abi === native) * 4 +
@@ -332,10 +368,14 @@ export default function CreateWizard({
         return score(b) - score(a);
       });
     if (matching.length > 0) {
+      setApiLevel(matching[0].api_level);
+      setRamMb(matching[0].api_level >= 33 ? 4096 : 3072);
       setAbi(matching[0].abi);
       const tagMatches = matching.filter((img) => img.abi === matching[0].abi);
       setTag(tagMatches.length > 0 ? tagMatches[0].tag : "");
     } else {
+      const parsed = parseInt(nextApiId, 10);
+      setApiLevel(Number.isFinite(parsed) ? parsed : null);
       setAbi("");
       setTag("");
     }
@@ -344,7 +384,7 @@ export default function CreateWizard({
   const handleAbiChange = (newAbi: string) => {
     setAbi(newAbi);
     const matching = images.filter(
-      (img) => img.api_level === apiLevel && img.abi === newAbi,
+      (img) => imageApiId(img) === apiId && img.abi === newAbi,
     );
     setTag(matching.length > 0 ? matching[0].tag : "");
   };
@@ -404,16 +444,23 @@ export default function CreateWizard({
       "14": 34,
       "15": 35,
       "16": 36,
+      "17": 37,
+      "18": 38,
     } as Record<string, number>
   )[release];
 
   useEffect(() => {
-    if (required && images.length) handleApiChange(required);
+    if (required && images.length) {
+      const match =
+        images.find((i) => i.api_level === required && i.installed) ||
+        images.find((i) => i.api_level === required);
+      if (match) handleApiChange(imageApiId(match));
+    }
   }, [required, images]);
 
   const installed = images.some(
     (i) =>
-      i.api_level === apiLevel && i.abi === abi && i.tag === tag && i.installed,
+      imageApiId(i) === apiId && i.abi === abi && i.tag === tag && i.installed,
   );
 
   const handleCreate = async () => {
@@ -421,7 +468,7 @@ export default function CreateWizard({
       setError("Device name is required");
       return;
     }
-    if (apiLevel === null || !abi || !tag) {
+    if (apiLevel === null || !apiId || !abi || !tag) {
       setError("Please select a complete system image (API, ABI, and variant)");
       return;
     }
@@ -439,7 +486,7 @@ export default function CreateWizard({
       !(await confirm("Host ABI is " + native + ". Continue with " + abi + "?"))
     )
       return;
-    const pkg = `system-images;android-${apiLevel};${tag};${abi}`;
+    const pkg = `system-images;android-${apiId};${tag};${abi}`;
 
     if (!installed) {
       if (
@@ -506,6 +553,7 @@ export default function CreateWizard({
       await invoke("create_device", {
         name: name.trim(),
         apiLevel,
+        apiId,
         abi,
         tag,
         fingerprintProfile: selectedProfile || null,
@@ -854,16 +902,17 @@ export default function CreateWizard({
                   </button>
                 </div>
                 <select
-                  value={apiLevel ?? ""}
-                  onChange={(e) => handleApiChange(Number(e.target.value))}
-                  disabled={busy || !!required || apiLevels.length === 0}
+                  value={apiId}
+                  onChange={(e) => handleApiChange(e.target.value)}
+                  disabled={busy || !!required || apiOptions.length === 0}
                 >
-                  {apiLevels.length === 0 && (
+                  {apiOptions.length === 0 && (
                     <option value="">-- None available --</option>
                   )}
-                  {apiLevels.map((lvl) => (
-                    <option key={lvl} value={lvl}>
-                      API {lvl}
+                  {apiOptions.map((opt) => (
+                    <option key={opt.id} value={opt.id}>
+                      API {opt.id} · {androidVersion(opt.level, opt.id)}
+                      {opt.installed ? " (Installed)" : ""}
                     </option>
                   ))}
                 </select>
@@ -900,7 +949,7 @@ export default function CreateWizard({
                     )}
                     {tags.map((tItem) => (
                       <option key={tItem} value={tItem}>
-                        {tItem}
+                        {tagDisplayName(tItem)}
                       </option>
                     ))}
                   </select>

@@ -74,7 +74,8 @@ pub fn cleanup_dangling_pointer(pointer_path: &Path, devices_dir: &Path) -> bool
 }
 
 /// Remove an unmanaged, incomplete/corrupt device directory (missing `config.ini`) if it is
-/// not actively locked by any running emulator process. Never removes valid AVDs with `config.ini`.
+/// empty or contains only leftover AVD/emulator artifacts and is not actively locked.
+/// Never removes valid AVDs (`config.ini`) or unrelated directories containing non-AVD files.
 pub fn cleanup_broken_orphan_dir(dir: &Path) -> bool {
     let Ok(meta) = fs::symlink_metadata(dir) else {
         return false;
@@ -82,13 +83,27 @@ pub fn cleanup_broken_orphan_dir(dir: &Path) -> bool {
     if meta.file_type().is_symlink() || !meta.is_dir() || dir.join("config.ini").is_file() {
         return false;
     }
-    if let Ok(entries) = fs::read_dir(dir) {
-        for entry in entries.flatten() {
-            if entry.file_name().to_string_lossy().ends_with(".lock")
-                && check_or_clean_lock(&entry.path()).is_err()
-            {
+    let Ok(entries) = fs::read_dir(dir) else {
+        return false;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
+        if name.ends_with(".lock") {
+            if check_or_clean_lock(&entry.path()).is_err() {
                 return false;
             }
+            continue;
+        }
+        let is_avd_artifact = name.ends_with(".tmp")
+            || name.ends_with(".ini")
+            || name.ends_with(".img")
+            || name.ends_with(".qcow2")
+            || name.ends_with(".log")
+            || name.ends_with(".pid")
+            || name == "snapshots"
+            || name == "data";
+        if !is_avd_artifact {
+            return false;
         }
     }
     remove_dir_retry(dir).is_ok()
@@ -548,6 +563,14 @@ impl Device {
         self.root_enabled = false;
         self.writable_system = false
     }
+}
+
+pub fn api_id_from_ini(content: &str) -> Option<String> {
+    let tail = content.split("android-").nth(1)?;
+    let raw = tail
+        .split(|c: char| !c.is_ascii_alphanumeric() && !matches!(c, '.' | '-' | '_'))
+        .next()?;
+    crate::downloader::parse_api_segment(&format!("android-{raw}")).map(|(_, id)| id)
 }
 
 pub fn api_from_ini(content: &str) -> Res<u8> {

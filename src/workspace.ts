@@ -33,8 +33,10 @@ export type Preferences = {
   automatic?: boolean;
 };
 
-export function androidVersion(api: number): string {
+export function androidVersion(api: number, apiId?: string): string {
   const map: Record<number, string> = {
+    38: "18",
+    37: "17",
     36: "16",
     35: "15",
     34: "14",
@@ -45,7 +47,35 @@ export function androidVersion(api: number): string {
     29: "10",
     28: "9",
   };
-  return map[api] ? `Android ${map[api]}` : `API ${api}`;
+  const base = map[api];
+  if (apiId && base) {
+    const betaMatch = apiId.match(/^\d+(?:\.(\d+))?-beta(\d+)$/i);
+    if (betaMatch) {
+      const minor = betaMatch[1] && betaMatch[1] !== "0" ? `.${betaMatch[1]}` : "";
+      return `Android ${base}${minor} Beta ${betaMatch[2]}`;
+    }
+    const minorMatch = apiId.match(/^\d+\.(\d+)$/);
+    if (minorMatch && minorMatch[1] !== "0") {
+      return `Android ${base}.${minorMatch[1]}`;
+    }
+  }
+  return base ? `Android ${base}` : `API ${apiId || api}`;
+}
+
+export function tagDisplayName(tag: string): string {
+  const labels: Record<string, string> = {
+    google_apis: "Google APIs",
+    google_apis_ps16k: "Google APIs (16 KB Page Size)",
+    google_apis_playstore: "Google Play",
+    google_apis_playstore_ps16k: "Google Play (16 KB Page Size)",
+    google_atd: "Google APIs ATD",
+    aosp_atd: "AOSP ATD",
+    default: "AOSP Default",
+    default_ps16k: "AOSP Default (16 KB Page Size)",
+    "android-tv": "Android TV",
+    "google-tv": "Google TV",
+  };
+  return labels[tag] ?? tag.replace(/_/g, " ");
 }
 
 export function unique(name: string, names: string[]) {

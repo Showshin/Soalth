@@ -409,6 +409,37 @@ pub fn extract_emulator_error(avd_dir: &Path) -> Option<String> {
     lines.last().map(|s| (*s).to_string())
 }
 
+/// Ensure `emulator-user.ini` never retains a negative `window.x` / `window.y` coordinate
+/// (a known Windows multi-DPI Qt Emulator bug that spawns frameless emulator windows off the top edge).
+fn sanitize_qt_window_pos(avd_dir: &Path) {
+    let user_ini = avd_dir.join("emulator-user.ini");
+    let Ok(raw) = fs::read_to_string(&user_ini) else {
+        return;
+    };
+    let mut dirty = false;
+    let mut out = String::with_capacity(raw.len() + 32);
+    for line in raw.lines() {
+        if let Some((k, v)) = line.split_once('=') {
+            let key = k.trim();
+            if key == "window.x" || key == "window.y" {
+                if let Ok(n) = v.trim().parse::<i32>() {
+                    if n < 0 {
+                        let safe = if key == "window.x" { 120 } else { 80 };
+                        out.push_str(&format!("{key} = {safe}\n"));
+                        dirty = true;
+                        continue;
+                    }
+                }
+            }
+        }
+        out.push_str(line);
+        out.push('\n');
+    }
+    if dirty {
+        let _ = fs::write(&user_ini, out);
+    }
+}
+
 impl EmulatorStore {
     pub fn spawn(&self, sdk: &Path, d: &Device, avd_dir: &Path, opts: SpawnOptions) -> Res<()> {
         let mut children = self.processes.lock().map_err(error)?;
@@ -418,6 +449,7 @@ impl EmulatorStore {
             }
             children.remove(&d.id);
         }
+        sanitize_qt_window_pos(avd_dir);
         let emu_path = sdk::get_emulator_path(sdk);
         let mut cmd = sdk::new_command(&emu_path);
         apply_sdk_env(&mut cmd, sdk);

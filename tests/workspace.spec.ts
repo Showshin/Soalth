@@ -1230,6 +1230,12 @@ test("Direct Android touch accuracy (Display Tab, Detached Popup, letterboxed bo
     const canvas = page.locator(".disp-chassis canvas");
     await expect(canvas).toBeVisible();
     await expect(page.locator(".disp-bar")).toContainText("1080 × 2400 · Portrait");
+    await expect
+      .poll(async () => {
+        const b = await canvas.boundingBox();
+        return b && b.height > 350 ? Math.abs(b.width / b.height - 1080 / 2400) : 99;
+      })
+      .toBeLessThan(0.03);
 
     const box = (await canvas.boundingBox())!;
     expect(box.width).toBeGreaterThan(150);
@@ -1346,6 +1352,131 @@ test("Direct Android touch accuracy (Display Tab, Detached Popup, letterboxed bo
     server.close();
   }
 });
+
+test("modern SDK API 36.1/37/38 options and external emulator sync panel", async ({ page }) => {
+  await page.addInitScript(() => {
+    const devices: any[] = [];
+    let externalAvds = [
+      {
+        name: "Chess",
+        avd_name: "Chess",
+        path: "C:\\Users\\ADMIN\\.android\\avd\\Chess.avd",
+        api_level: 36,
+        port: 5554,
+        status: "running",
+      },
+    ];
+    const extCalls: any[] = [];
+    Object.assign(window, {
+      extCalls,
+      __TAURI_INTERNALS__: {
+        invoke: async (cmd: string, args: any = {}) => {
+          extCalls.push({ cmd, args });
+          if (cmd === "list_devices") return devices;
+          if (cmd === "get_config")
+            return {
+              sdk_path: "C:\\Android\\Sdk",
+              devices_dir: "C:\\Users\\ADMIN\\AppData\\Roaming\\soalth\\devices",
+              api_server_port: 8080,
+              default_headless: false,
+              auto_start_api: true,
+              default_abi: "x86_64",
+              default_tag: "google_apis",
+              default_api_level: 37,
+            };
+          if (cmd === "list_profiles")
+            return [{ name: "Google Pixel 9 Pro", brand: "Google", model: "Pixel 9 Pro", manufacturer: "Google", device: "caiman", fingerprint: "google/caiman/caiman:16/BP2A/1:user/release-keys", dpi: 480, resolution_w: 1280, resolution_h: 2856 }];
+          if (cmd === "list_available_images_cmd")
+            return [
+              { api_level: 38, api_id: "38.0-beta2", abi: "x86_64", tag: "google_apis_ps16k", description: "16 KB Page Size Google APIs Intel x86_64 Atom System Image", installed: false },
+              { api_level: 37, api_id: "37.2", abi: "x86_64", tag: "google_apis", description: "Google APIs Intel x86_64 Atom System Image", installed: true },
+              { api_level: 37, api_id: "37.2", abi: "x86_64", tag: "google_apis_playstore_ps16k", description: "16 KB Page Size Google Play Intel x86_64 Atom System Image", installed: false },
+              { api_level: 36, api_id: "36.1", abi: "x86_64", tag: "google_apis", description: "Google APIs Intel x86_64 Atom System Image", installed: false },
+            ];
+          if (cmd === "studio") {
+            if (args.op === "external_emulators") return externalAvds;
+            if (args.op === "stop_external") {
+              externalAvds = externalAvds.map((e) => ({ ...e, port: 0, status: "stopped" }));
+              return { stopped: args.v?.port };
+            }
+            if (args.op === "info")
+              return {
+                abi: "x86_64",
+                sdk: true,
+                adb: true,
+                emulator: true,
+                free: 50_000_000_000,
+                recommendedCpu: 4,
+              };
+            if (args.op === "preferences") return {};
+            return [];
+          }
+          if (cmd === "operation" && args.op === "import") {
+            const dev = {
+              id: "chess",
+              display_name: args.v?.name || "Chess",
+              avd_name: "soalth_chess",
+              api_level: 36,
+              status: "stopped",
+              port: 0,
+              root_enabled: false,
+              adb_enabled: true,
+              created_at: "2026-12-28",
+            };
+            devices.push(dev);
+            externalAvds = [];
+            return dev;
+          }
+          if (cmd === "plugin:dialog|confirm") return true;
+          return null;
+        },
+      },
+    });
+  });
+
+  await page.setViewportSize({ width: 1280, height: 800 });
+  await page.goto("/");
+
+  // 1. Even with 0/0 managed devices, running external emulator is immediately surfaced!
+  await expect(page.locator(".external-avd-banner")).toContainText("External emulator running outside Soalth");
+  await expect(page.locator(".external-avd-banner")).toContainText("Chess");
+  await expect(page.locator(".external-avd-banner")).toContainText("emulator-5554");
+  await expect(page.locator(".external-avd-card")).toContainText("Chess");
+  await page.screenshot({ path: ".test-results/external-sync-dark.png" });
+
+  // Light theme visual check
+  await page.getByRole("button", { name: "Theme" }).click();
+  await page.screenshot({ path: ".test-results/external-sync-light.png" });
+  await page.getByRole("button", { name: "Theme" }).click();
+
+  // 2. Open Settings -> verify API 38 Beta & API 37 + 16 KB page-size tags exist
+  await page.locator('button[title="Settings"]').click();
+  const settingsSelects = page.locator(".settings-panel select");
+  await expect(settingsSelects.nth(0)).toContainText("Android 18 Beta (API 38)");
+  await expect(settingsSelects.nth(0)).toContainText("Android 17 (API 37)");
+  await expect(settingsSelects.nth(2)).toContainText("Google APIs (16 KB Page Size)");
+  await page.locator('.settings-panel button[aria-label="Close settings"]').click();
+
+  // 3. Open Create Wizard -> Step 1 -> verify API 38.0-beta2, 37.2, 36.1 & 16 KB variant labels
+  await page.getByRole("button", { name: "New device" }).first().click();
+  await page.locator(".modal").getByRole("button", { name: /Next/i }).click();
+  const apiSelect = page.locator(".modal select").first();
+  await expect(apiSelect).toContainText("API 38.0-beta2 · Android 18 Beta 2");
+  await expect(apiSelect).toContainText("API 37.2 · Android 17.2 (Installed)");
+  await expect(apiSelect).toContainText("API 36.1 · Android 16.1");
+  await apiSelect.selectOption("38.0-beta2");
+  const variantSelect = page.locator(".modal select").nth(2);
+  await expect(variantSelect).toContainText("Google APIs (16 KB Page Size)");
+  await page.screenshot({ path: ".test-results/wizard-modern-sdk.png" });
+  await page.locator('.modal button[aria-label="Close"]').click();
+
+  // 4. Stop & Import external emulator -> moves cleanly into managed library!
+  await page.locator(".external-avd-banner .btn-primary").click();
+  await expect(page.locator(".device-card")).toHaveCount(1);
+  await expect(page.locator(".device-card")).toContainText("Chess");
+  await expect(page.locator(".external-avd-banner")).toHaveCount(0);
+});
+
 
 
 

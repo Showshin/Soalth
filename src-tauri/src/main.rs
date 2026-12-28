@@ -136,6 +136,7 @@ async fn create_device(
     state: State<'_>,
     name: String,
     api_level: u8,
+    api_id: Option<String>,
     abi: String,
     tag: String,
     fingerprint_profile: Option<String>,
@@ -152,6 +153,7 @@ async fn create_device(
         json!({
             "name": name,
             "api_level": api_level,
+            "api_id": api_id,
             "abi": abi,
             "tag": tag,
             "fingerprint_profile": fingerprint_profile,
@@ -1464,6 +1466,9 @@ fn run() -> Res<()> {
         }
     }
 
+    // Synchronously reconcile any orphaned Soalth AVDs & dangling pointers before the UI or
+    // MCP server serves its very first request so the library is never stale on launch.
+    let _ = api_state.reconcile_orphans_on_startup();
     let shutdown_state = api_state.clone();
     api_state.clone().monitor();
     let app = tauri::Builder::default()

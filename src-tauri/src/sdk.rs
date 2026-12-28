@@ -24,6 +24,7 @@ pub fn new_command(program: impl AsRef<std::ffi::OsStr>) -> Command {
 #[derive(Debug, Clone, Serialize)]
 pub struct SystemImage {
     pub api_level: u8,
+    pub api_id: String,
     pub abi: String,
     pub tag: String,
     pub description: String,
@@ -205,10 +206,7 @@ pub fn list_installed_images(sdk_path: &std::path::Path) -> Vec<SystemImage> {
     };
     for api_entry in api_dirs.flatten() {
         let api_name = api_entry.file_name().to_string_lossy().to_string();
-        let Some(api_level) = api_name
-            .strip_prefix("android-")
-            .and_then(|s| s.parse::<u8>().ok())
-        else {
+        let Some((api_level, api_id)) = crate::downloader::parse_api_segment(&api_name) else {
             continue;
         };
         let Ok(tag_dirs) = std::fs::read_dir(api_entry.path()) else {
@@ -226,17 +224,18 @@ pub fn list_installed_images(sdk_path: &std::path::Path) -> Vec<SystemImage> {
                 let abi = abi_entry.file_name().to_string_lossy().to_string();
                 images.push(SystemImage {
                     api_level,
+                    api_id: api_id.clone(),
                     abi,
                     tag: tag.clone(),
-                    description: format!("Installed Android API {api_level} ({tag})"),
+                    description: format!("Installed Android API {api_id} ({tag})"),
                     installed: true,
                 });
             }
         }
     }
     images.sort_by(|a, b| {
-        b.api_level
-            .cmp(&a.api_level)
+        crate::downloader::api_id_sort_key(&b.api_id)
+            .cmp(&crate::downloader::api_id_sort_key(&a.api_id))
             .then_with(|| a.abi.cmp(&b.abi))
             .then_with(|| a.tag.cmp(&b.tag))
     });
@@ -258,7 +257,7 @@ pub fn list_available_images(sdk_path: &std::path::Path) -> Result<Vec<SystemIma
                     .map(|mut img| {
                         img.installed = sdk_path
                             .join("system-images")
-                            .join(format!("android-{}", img.api_level))
+                            .join(format!("android-{}", img.api_id))
                             .join(&img.tag)
                             .join(&img.abi)
                             .join("source.properties")
@@ -306,7 +305,7 @@ pub fn list_available_images(sdk_path: &std::path::Path) -> Result<Vec<SystemIma
     for line in stdout.lines() {
         let trimmed = line.trim();
         // Lines look like:
-        //   system-images;android-34;google_apis;x86_64    | 14 | Google APIs Intel x86_64 Atom System Image
+        //   system-images;android-37.2;google_apis;x86_64    | 2 | Google APIs Intel x86_64 Atom System Image
         if !trimmed.starts_with("system-images;android-") {
             continue;
         }
@@ -322,15 +321,13 @@ pub fn list_available_images(sdk_path: &std::path::Path) -> Result<Vec<SystemIma
             String::new()
         };
 
-        // Parse: system-images;android-{api};{tag};{abi}
+        // Parse: system-images;android-{api_id};{tag};{abi}
         let segments: Vec<&str> = package_path.split(';').collect();
         if segments.len() < 4 {
             continue;
         }
-        let api_str = segments[1].strip_prefix("android-").unwrap_or(segments[1]);
-        let api_level: u8 = match api_str.parse() {
-            Ok(v) => v,
-            Err(_) => continue,
+        let Some((api_level, api_id)) = crate::downloader::parse_api_segment(segments[1]) else {
+            continue;
         };
         let tag = segments[2].to_string();
         let abi = segments[3].to_string();
@@ -345,20 +342,21 @@ pub fn list_available_images(sdk_path: &std::path::Path) -> Result<Vec<SystemIma
         images.push(SystemImage {
             installed,
             api_level,
+            api_id,
             abi,
             tag,
             description,
         });
     }
 
-    // Sort by API level descending, then ABI, then tag
+    // Sort by API version descending, then ABI, then tag
     images.sort_by(|a, b| {
-        b.api_level
-            .cmp(&a.api_level)
+        crate::downloader::api_id_sort_key(&b.api_id)
+            .cmp(&crate::downloader::api_id_sort_key(&a.api_id))
             .then_with(|| a.abi.cmp(&b.abi))
             .then_with(|| a.tag.cmp(&b.tag))
     });
-    images.dedup_by(|a, b| a.api_level == b.api_level && a.abi == b.abi && a.tag == b.tag);
+    images.dedup_by(|a, b| a.api_id == b.api_id && a.abi == b.abi && a.tag == b.tag);
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some(ImageCacheEntry {

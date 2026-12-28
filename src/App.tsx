@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useCallback, useRef } from "react";
+import { useState, useEffect, useCallback, useRef } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 import DeviceCard, { Device } from "./components/DeviceCard";
@@ -16,7 +16,7 @@ import {
   Screen,
   Metrics,
 } from "./components/Studio";
-import { studio, task, Preferences, unique, notify, ToastKind, OperationProgress, androidVersion, parseNumericIni } from "./workspace";
+import { studio, task, Preferences, unique, ToastKind, OperationProgress, androidVersion, parseNumericIni } from "./workspace";
 import {
   Settings,
   LayoutGrid,
@@ -52,6 +52,15 @@ import {
 import { confirm, open } from "@tauri-apps/plugin-dialog";
 
 type ToastItem = { text: string; kind: ToastKind };
+
+type ExternalAvd = {
+  name: string;
+  avd_name: string;
+  path: string | null;
+  api_level: number;
+  port: number;
+  status: string;
+};
 
 function statusBadgeKind(status: string): string {
   if (status === "running") return "running";
@@ -177,6 +186,8 @@ export default function App() {
   const [toast, setToast] = useState<ToastItem | null>(null);
 
   const [pref, prefs] = useState<Record<string, Preferences>>({});
+  const [externalAvds, setExternalAvds] = useState<ExternalAvd[]>([]);
+  const [extBusy, setExtBusy] = useState<string | null>(null);
   const [sdkRevision, refreshSdk] = useState(0);
   const [page, go] = useState("devices");
   const [tab, view] = useState(0);
@@ -238,12 +249,58 @@ export default function App() {
         }
         return next;
       });
-      const p = await studio("preferences");
+      const [p, ext] = await Promise.all([
+        studio("preferences").catch(() => null),
+        studio<ExternalAvd[]>("external_emulators").catch(() => null),
+      ]);
       if (p) prefs(p);
+      if (Array.isArray(ext)) setExternalAvds(ext);
     } catch (e) {
       showToast(String(e), "error");
     }
   }, [showToast]);
+
+  const handleStopExternal = useCallback(
+    async (ext: ExternalAvd) => {
+      if (!ext.port || extBusy) return;
+      setExtBusy(ext.avd_name);
+      try {
+        await studio("stop_external", "", { port: ext.port });
+        showToast(`Stopped external emulator ${ext.name}`, "success");
+        setTimeout(() => loadDevices(), 800);
+      } catch (e) {
+        showToast(String(e), "error");
+      } finally {
+        setExtBusy(null);
+      }
+    },
+    [extBusy, loadDevices, showToast],
+  );
+
+  const handleImportExternal = useCallback(
+    async (ext: ExternalAvd) => {
+      if (!ext.path || extBusy) return;
+      setExtBusy(ext.avd_name);
+      try {
+        if (ext.port > 0) {
+          await studio("stop_external", "", { port: ext.port });
+          await new Promise((r) => setTimeout(r, 1500));
+        }
+        const imported = await task<Device>("import", "", {
+          path: ext.path,
+          name: ext.name,
+        });
+        showToast(`Imported "${ext.name}" into Soalth`, "success");
+        await loadDevices();
+        if (imported?.id) setSelectedDeviceId(imported.id);
+      } catch (e) {
+        showToast(String(e), "error");
+      } finally {
+        setExtBusy(null);
+      }
+    },
+    [extBusy, loadDevices, showToast],
+  );
 
   // Tick 1s timer only while at least one device is starting/booting/stopping
   useEffect(() => {
@@ -804,6 +861,65 @@ export default function App() {
                   />
                 ))
               )}
+
+              {externalAvds.length > 0 && (
+                <div className="external-avd-group">
+                  <div className="external-avd-header">
+                    <span>External AVDs</span>
+                    <span className="external-avd-count">
+                      {externalAvds.length}
+                    </span>
+                  </div>
+                  {externalAvds.map((ext) => (
+                    <div
+                      key={ext.avd_name}
+                      className={`external-avd-card ${ext.port > 0 ? "is-running" : ""}`}
+                    >
+                      <div className="external-avd-meta">
+                        <span
+                          className={`status-dot ${ext.port > 0 ? "running" : "stopped"}`}
+                        />
+                        <strong className="external-avd-name">
+                          {ext.name}
+                        </strong>
+                        {ext.port > 0 && (
+                          <span className="tag-pill">:{ext.port}</span>
+                        )}
+                      </div>
+                      <div className="external-avd-sub">
+                        {ext.port > 0
+                          ? "Running outside Soalth"
+                          : ext.api_level > 0
+                            ? `${androidVersion(ext.api_level)} (API ${ext.api_level}) · Unmanaged`
+                            : "Unmanaged AVD"}
+                      </div>
+                      <div className="external-avd-actions">
+                        {ext.port > 0 && (
+                          <button
+                            type="button"
+                            className="btn-secondary btn-sm"
+                            disabled={extBusy === ext.avd_name}
+                            onClick={() => handleStopExternal(ext)}
+                          >
+                            <Square size={11} /> Stop
+                          </button>
+                        )}
+                        {ext.path && (
+                          <button
+                            type="button"
+                            className="btn-primary btn-sm"
+                            disabled={extBusy === ext.avd_name}
+                            onClick={() => handleImportExternal(ext)}
+                          >
+                            <FolderInput size={11} />{" "}
+                            {ext.port > 0 ? "Stop & Import" : "Import"}
+                          </button>
+                        )}
+                      </div>
+                    </div>
+                  ))}
+                </div>
+              )}
             </div>
 
             {selectedList.length > 0 && (
@@ -952,6 +1068,65 @@ export default function App() {
                       deterministic process control.
                     </p>
                   </div>
+
+                  {externalAvds.length > 0 && (
+                    <div className="external-avd-banner">
+                      <div className="external-avd-banner-head">
+                        <AlertTriangle size={14} />
+                        <strong>
+                          {externalAvds.some((e) => e.port > 0)
+                            ? "External emulator running outside Soalth"
+                            : "Unmanaged AVDs found in ~/.android/avd"}
+                        </strong>
+                      </div>
+                      <p className="external-avd-banner-desc">
+                        Import into Soalth to manage them here with 60 FPS GPU display, accurate touch, and synchronized MCP control.
+                      </p>
+                      <div className="external-avd-banner-list">
+                        {externalAvds.map((ext) => (
+                          <div key={ext.avd_name} className="external-avd-row">
+                            <span
+                              className={`status-dot ${ext.port > 0 ? "running" : "stopped"}`}
+                            />
+                            <span className="external-avd-row-name">
+                              {ext.name}
+                            </span>
+                            <span className="external-avd-row-meta">
+                              {ext.port > 0
+                                ? `emulator-${ext.port} · ${ext.status}`
+                                : ext.api_level > 0
+                                  ? `${androidVersion(ext.api_level)} (API ${ext.api_level})`
+                                  : "AVD"}
+                            </span>
+                            <div className="external-avd-row-btns">
+                              {ext.port > 0 && (
+                                <button
+                                  type="button"
+                                  className="btn-secondary btn-sm"
+                                  disabled={extBusy === ext.avd_name}
+                                  onClick={() => handleStopExternal(ext)}
+                                >
+                                  Stop
+                                </button>
+                              )}
+                              {ext.path && (
+                                <button
+                                  type="button"
+                                  className="btn-primary btn-sm"
+                                  disabled={extBusy === ext.avd_name}
+                                  onClick={() => handleImportExternal(ext)}
+                                >
+                                  {ext.port > 0
+                                    ? "Stop & Import"
+                                    : "Import to Soalth"}
+                                </button>
+                              )}
+                            </div>
+                          </div>
+                        ))}
+                      </div>
+                    </div>
+                  )}
 
                   <div className="empty-actions">
                     <button

@@ -709,6 +709,7 @@ fn native_avd_creation_is_instant_and_writes_optimal_config() {
         "fast_test_dev",
         "Fast Test",
         35,
+        None,
         "x86_64",
         "google_apis",
         None,
@@ -2584,4 +2585,178 @@ fn available_auto_cleans_dangling_pointer_and_empty_leftover_dir_for_recreation(
     let err = library::available(&s.device_store, "Live Orphan").unwrap_err();
     assert!(err.contains("Already exists: live_orphan"), "got: {err}");
     assert!(live_orphan.join("config.ini").is_file());
+}
+
+#[test]
+fn modern_android_sdk_api_36_1_37_38_beta_and_ps16k_supported() {
+    // 1. Package & API segment parsing
+    assert_eq!(
+        downloader::parse_api_segment("android-36"),
+        Some((36, "36".into()))
+    );
+    assert_eq!(
+        downloader::parse_api_segment("android-36.1"),
+        Some((36, "36.1".into()))
+    );
+    assert_eq!(
+        downloader::parse_api_segment("android-37.0"),
+        Some((37, "37.0".into()))
+    );
+    assert_eq!(
+        downloader::parse_api_segment("android-37.2"),
+        Some((37, "37.2".into()))
+    );
+    assert_eq!(
+        downloader::parse_api_segment("android-38.0-beta2"),
+        Some((38, "38.0-beta2".into()))
+    );
+    assert_eq!(downloader::parse_api_segment("android-CANARY"), None);
+    assert_eq!(downloader::parse_api_segment("android-../37"), None);
+
+    // 2. Semantic descending sort order: 38.0-beta2 > 37.2 > 37.1 > 37.0 > 36.1 > 36
+    let mut ids = vec!["36", "37.0", "38.0-beta2", "36.1", "37.2", "37.1"];
+    ids.sort_by_key(|a| std::cmp::Reverse(downloader::api_id_sort_key(a)));
+    assert_eq!(
+        ids,
+        vec!["38.0-beta2", "37.2", "37.1", "37.0", "36.1", "36"]
+    );
+
+    // 3. `service::package` accepts modern minor/beta + ps16k packages
+    assert!(service::package(
+        "system-images;android-36.1;google_apis;x86_64"
+    ));
+    assert!(service::package(
+        "system-images;android-37.2;google_apis_playstore;x86_64"
+    ));
+    assert!(service::package(
+        "system-images;android-38.0-beta2;google_apis_ps16k;x86_64"
+    ));
+
+    // 4. XML parsing extracts 37.2 + 38.0-beta2 ps16k packages
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+<sdk:sdk-sys-img xmlns:sdk="http://schemas.android.com/sdk/android/repo/sys-img2/03">
+  <remotePackage path="system-images;android-37.2;google_apis;x86_64">
+    <revision><major>2</major></revision>
+    <display-name>Google APIs Intel x86_64 Atom System Image</display-name>
+    <uses-license ref="android-sdk-license"/>
+    <channelRef ref="channel-0"/>
+    <archives><archive><complete><size>1200000000</size><checksum type="sha1">abc123</checksum><url>x86_64-37_2.zip</url></complete></archive></archives>
+  </remotePackage>
+  <remotePackage path="system-images;android-38.0-beta2;google_apis_ps16k;x86_64">
+    <revision><major>1</major></revision>
+    <display-name>16 KB Page Size Google APIs Intel x86_64 Atom System Image</display-name>
+    <uses-license ref="android-sdk-license"/>
+    <channelRef ref="channel-0"/>
+    <archives><archive><complete><size>1300000000</size><checksum type="sha1">def456</checksum><url>x86_64-38_0_beta2.zip</url></complete></archive></archives>
+  </remotePackage>
+</sdk:sdk-sys-img>"#;
+    let pkgs = downloader::parse_sys_img_xml(
+        xml,
+        "https://dl.google.com/android/repository/sys-img/google_apis/sys-img2-3.xml",
+    );
+    assert_eq!(pkgs.len(), 2);
+    assert_eq!(pkgs[0].api_level, 37);
+    assert_eq!(pkgs[0].api_id, "37.2");
+    assert_eq!(pkgs[1].api_level, 38);
+    assert_eq!(pkgs[1].api_id, "38.0-beta2");
+    assert_eq!(pkgs[1].tag, "google_apis_ps16k");
+
+    // 5. Local SDK scan + native AVD creation with api_id=37.2 and auto-resolve when api_id=None
+    let tmp = tempfile::tempdir().unwrap();
+    let sdk_dir = tmp.path().join("sdk");
+    let img_dir = sdk_dir.join("system-images/android-37.2/google_apis_playstore_ps16k/x86_64");
+    fs::create_dir_all(&img_dir).unwrap();
+    fs::write(
+        img_dir.join("source.properties"),
+        "Pkg.Revision=2\nSystemImage.TagDisplay=Google Play (16 KB)\n",
+    )
+    .unwrap();
+    let installed = sdk::list_installed_images(&sdk_dir);
+    assert_eq!(installed.len(), 1);
+    assert_eq!(installed[0].api_level, 37);
+    assert_eq!(installed[0].api_id, "37.2");
+
+    let avd_home = tmp.path().join("avd_home");
+    let devices_dir = tmp.path().join("devices");
+    fs::create_dir_all(&avd_home).unwrap();
+    fs::create_dir_all(&devices_dir).unwrap();
+    let _avd_guard = AvdHomeGuard::set(&avd_home);
+
+    let dev = avd_manager::create_avd(
+        &sdk_dir,
+        "android17_dev",
+        "Android 17",
+        37,
+        None, // must auto-resolve to installed android-37.2
+        "x86_64",
+        "google_apis_playstore_ps16k",
+        None,
+        Some(1080),
+        Some(2400),
+        Some(420),
+        true,
+        &avd_manager::HardwareOptions::default(),
+        &devices_dir,
+    )
+    .unwrap();
+    assert_eq!(dev.api_level, 37);
+    let ini = fs::read_to_string(devices_dir.join("android17_dev/config.ini")).unwrap();
+    assert!(ini
+        .contains("image.sysdir.1=system-images/android-37.2/google_apis_playstore_ps16k/x86_64/"));
+    assert!(ini.contains("PlayStore.enabled=true"));
+    let ptr = fs::read_to_string(avd_home.join("soalth_android17_dev.ini")).unwrap();
+    assert!(ptr.contains("target=android-37.2"));
+}
+
+#[test]
+fn discover_external_avds_surfaces_unmanaged_avds_and_excludes_managed_ones() {
+    let tmp = tempfile::tempdir().unwrap();
+    let devices_dir = tmp.path().join("devices");
+    let avd_home = tmp.path().join("avd_home");
+    fs::create_dir_all(&devices_dir).unwrap();
+    fs::create_dir_all(&avd_home).unwrap();
+    let _avd_guard = AvdHomeGuard::set(&avd_home);
+
+    // Managed Soalth device (should NOT appear in external_emulators)
+    let managed_dir = devices_dir.join("pixel");
+    fs::create_dir_all(&managed_dir).unwrap();
+    fs::write(
+        managed_dir.join("config.ini"),
+        "image.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+    )
+    .unwrap();
+    fs::write(
+        avd_home.join("soalth_pixel.ini"),
+        format!("path={}\ntarget=android-35\n", managed_dir.display()),
+    )
+    .unwrap();
+
+    // Unmanaged external AVD (e.g. created outside Soalth by Android Studio or an AI agent)
+    let ext_dir = avd_home.join("Chess.avd");
+    fs::create_dir_all(&ext_dir).unwrap();
+    fs::write(
+        ext_dir.join("config.ini"),
+        "image.sysdir.1=system-images/android-36.1/google_apis_playstore/x86_64/\n",
+    )
+    .unwrap();
+    fs::write(
+        avd_home.join("Chess.ini"),
+        format!("path={}\ntarget=android-36.1\n", ext_dir.display()),
+    )
+    .unwrap();
+
+    let s = state(&devices_dir);
+    s.reconcile_orphans_on_startup();
+    assert_eq!(s.device_store.list().unwrap().len(), 1);
+
+    let external = s.discover_external_avds();
+    assert_eq!(
+        external.len(),
+        1,
+        "expected only unmanaged Chess AVD, got: {external:?}"
+    );
+    assert_eq!(external[0]["name"], "Chess");
+    assert_eq!(external[0]["avd_name"], "Chess");
+    assert_eq!(external[0]["api_level"], 36);
+    assert_eq!(external[0]["status"], "stopped");
 }

@@ -1,4 +1,4 @@
-import { notify, studio } from "../workspace";
+import { notify, studio, tagDisplayName } from "../workspace";
 import { useState, useEffect } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
@@ -66,6 +66,8 @@ interface Props {
 }
 
 const API_LEVELS = [
+  { value: 38, label: "Android 18 Beta (API 38)" },
+  { value: 37, label: "Android 17 (API 37)" },
   { value: 36, label: "Android 16 (API 36)" },
   { value: 35, label: "Android 15 (API 35)" },
   { value: 34, label: "Android 14 (API 34)" },
@@ -73,12 +75,15 @@ const API_LEVELS = [
   { value: 32, label: "Android 12L (API 32)" },
   { value: 31, label: "Android 12 (API 31)" },
   { value: 30, label: "Android 11 (API 30)" },
+  { value: 29, label: "Android 10 (API 29)" },
 ];
 
 const ABI_OPTIONS = ["x86_64", "arm64-v8a", "x86", "armeabi-v7a"];
 const TAG_OPTIONS = [
   "google_apis",
   "google_apis_playstore",
+  "google_apis_ps16k",
+  "google_apis_playstore_ps16k",
   "google_atd",
   "android-tv",
   "default",
@@ -468,7 +473,7 @@ export default function SettingsPanel({ onClose, onChanged }: Props) {
                     >
                       {TAG_OPTIONS.map((tagOpt) => (
                         <option key={tagOpt} value={tagOpt}>
-                          {tagOpt.replace(/_/g, " ")}
+                          {tagDisplayName(tagOpt)}
                         </option>
                       ))}
                     </select>

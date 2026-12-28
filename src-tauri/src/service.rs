@@ -29,7 +29,7 @@ pub fn package(s: &str) -> bool {
     matches!(
         parts.as_slice(),
         ["platform-tools"] | ["emulator"] | ["cmdline-tools", "latest"]
-    ) || matches!(parts.as_slice(),["system-images",api,tag,abi] if api.strip_prefix("android-").is_some_and(|n|n.parse::<u8>().is_ok())&&part(tag)&&part(abi))
+    ) || matches!(parts.as_slice(), ["system-images", api, tag, abi] if crate::downloader::parse_api_segment(api).is_some() && part(tag) && part(abi))
 }
 impl AppState {
     pub fn emit_progress(
@@ -190,9 +190,19 @@ impl AppState {
             {
                 return Err("Invalid API level".into());
             }
+            let api_id_opt = v["api_id"]
+                .as_str()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             let level = fp
                 .as_ref()
                 .and_then(fingerprint::api_level)
+                .or_else(|| {
+                    api_id_opt.and_then(|raw| {
+                        crate::downloader::parse_api_segment(&format!("android-{raw}"))
+                            .map(|(major, _)| major)
+                    })
+                })
                 .or_else(|| v["api_level"].as_u64()?.try_into().ok())
                 .unwrap_or(cfg.default_api_level);
             let hw_opts = HardwareOptions {
@@ -201,18 +211,22 @@ impl AppState {
                 disk_gb: v["disk_gb"].as_u64().and_then(|n| u16::try_from(n).ok()),
                 gpu_mode: v["gpu_mode"].as_str().map(String::from),
             };
+            let api_label = api_id_opt
+                .map(|s| s.to_string())
+                .unwrap_or_else(|| level.to_string());
             self.emit_progress(
                 &id,
                 "create",
                 "Creating AVD & optimizing hardware…",
                 Some(45),
-                &format!("API {level} · {abi}"),
+                &format!("API {api_label} · {abi}"),
             );
             let d = avd_manager::create_avd(
                 &sdk,
                 &id,
                 name,
                 level,
+                api_id_opt,
                 abi,
                 tag,
                 fp.as_ref().map(|p| p.name.clone()),
@@ -613,7 +627,7 @@ impl AppState {
     ///   so it is immediately visible in the UI instead of hidden behind `0/0`.
     /// - Incomplete/corrupt leftover folder (no `config.ini`, unlocked) -> removed automatically.
     /// - Dangling `~/.android/avd/soalth_*.ini` pointer -> removed automatically.
-    fn reconcile_orphans_on_startup(&self) -> bool {
+    pub fn reconcile_orphans_on_startup(&self) -> bool {
         let Ok(existing) = self.device_store.list() else {
             return false;
         };
@@ -721,6 +735,148 @@ impl AppState {
         changed
     }
 
+    /// Discover running emulators on ADB and unmanaged external AVDs in `~/.android/avd/`
+    /// that are NOT registered in Soalth's managed `library.sqlite` (for example AVDs created or
+    /// started directly by an external agent, Android Studio, or `avdmanager`).
+    pub fn discover_external_avds(&self) -> Vec<V> {
+        let managed = self.device_store.list().unwrap_or_default();
+        let managed_avds: std::collections::HashSet<String> =
+            managed.iter().map(|d| d.avd_name.clone()).collect();
+        let managed_ports: std::collections::HashSet<u16> = managed
+            .iter()
+            .filter(|d| d.port != 0)
+            .map(|d| d.port)
+            .collect();
+
+        // Map of avd_name -> (path, api_level, port, status)
+        let mut found: std::collections::BTreeMap<String, (Option<PathBuf>, u8, u16, String)> =
+            std::collections::BTreeMap::new();
+
+        // 1. Scan `~/.android/avd/*.ini` for valid external AVDs not managed by Soalth.
+        if let Ok(avd_root) = lib::root() {
+            if let Ok(entries) = fs::read_dir(avd_root) {
+                for entry in entries.flatten() {
+                    let p = entry.path();
+                    if p.is_symlink() || !p.is_file() {
+                        continue;
+                    }
+                    let fname = entry.file_name().to_string_lossy().into_owned();
+                    let Some(avd_name) = fname.strip_suffix(".ini") else {
+                        continue;
+                    };
+                    if avd_name.is_empty() || managed_avds.contains(avd_name) {
+                        continue;
+                    }
+                    let Some(target) = lib::pointer_target(&p) else {
+                        continue;
+                    };
+                    if !target.join("config.ini").is_file() {
+                        continue;
+                    }
+                    let api_level = fs::read_to_string(target.join("config.ini"))
+                        .ok()
+                        .and_then(|c| lib::api_from_ini(&c).ok())
+                        .unwrap_or(0);
+                    found.insert(
+                        avd_name.to_string(),
+                        (Some(target), api_level, 0, "stopped".into()),
+                    );
+                }
+            }
+        }
+
+        // 2. Scan live `adb devices` so any running emulator launched outside Soalth is immediately visible.
+        if let Ok(sdk) = self.sdk() {
+            if sdk::get_adb_path(&sdk).is_file() {
+                if let Ok(bytes) = emulator::adb(&sdk, &["devices"], 4) {
+                    for line in String::from_utf8_lossy(&bytes).lines() {
+                        let mut parts = line.split_whitespace();
+                        let Some(port) = parts
+                            .next()
+                            .and_then(|serial| serial.strip_prefix("emulator-"))
+                            .and_then(|n| n.parse::<u16>().ok())
+                        else {
+                            continue;
+                        };
+                        let adb_state = parts.next().unwrap_or("");
+                        let detected_name = emulator::detect_avd_name(&sdk, port, adb_state);
+                        if detected_name
+                            .as_ref()
+                            .is_some_and(|n| managed_avds.contains(n))
+                            || (detected_name.is_none() && managed_ports.contains(&port))
+                        {
+                            continue;
+                        }
+                        let status = match adb_state {
+                            "device" => "running",
+                            "offline" => "booting",
+                            _ => "offline",
+                        }
+                        .to_string();
+                        let key = detected_name.unwrap_or_else(|| format!("emulator-{port}"));
+                        if let Some(entry) = found.get_mut(&key) {
+                            entry.2 = port;
+                            entry.3 = status;
+                        } else {
+                            let target = lib::pointer(&key)
+                                .ok()
+                                .and_then(|ptr| lib::pointer_target(&ptr))
+                                .filter(|dir| dir.join("config.ini").is_file());
+                            let api_level = target
+                                .as_ref()
+                                .and_then(|dir| fs::read_to_string(dir.join("config.ini")).ok())
+                                .and_then(|c| lib::api_from_ini(&c).ok())
+                                .unwrap_or(0);
+                            found.insert(key, (target, api_level, port, status));
+                        }
+                    }
+                }
+            }
+        }
+
+        let mut list: Vec<V> = found
+            .into_iter()
+            .map(|(avd_name, (path, api_level, port, status))| {
+                let display = avd_name
+                    .strip_prefix("soalth_")
+                    .unwrap_or(&avd_name)
+                    .to_string();
+                json!({
+                    "name": display,
+                    "avd_name": avd_name,
+                    "path": path.map(|p| p.to_string_lossy().into_owned()),
+                    "api_level": api_level,
+                    "port": port,
+                    "status": status,
+                })
+            })
+            .collect();
+        // Sort running external emulators first, then alphabetically.
+        list.sort_by(|a, b| {
+            let ap = a["port"].as_u64().unwrap_or(0) > 0;
+            let bp = b["port"].as_u64().unwrap_or(0) > 0;
+            bp.cmp(&ap).then_with(|| {
+                a["name"]
+                    .as_str()
+                    .unwrap_or("")
+                    .cmp(b["name"].as_str().unwrap_or(""))
+            })
+        });
+        list
+    }
+
+    /// Gracefully stop a running external (unmanaged) emulator by its ADB port.
+    pub fn stop_external_emulator(&self, port: u16) -> Res<()> {
+        if port < 5554 {
+            return Err("Invalid emulator port".into());
+        }
+        let sdk = self.sdk()?;
+        let _ = command(&sdk, port, &["emu", "kill"]);
+        self.device_store
+            .event(&format!("emulator-{port} • stopped external emulator"));
+        Ok(())
+    }
+
     /// Reconcile orphaned folders/pointers and any leftover `port != 0` devices after an
     /// unexpected crash, hard kill, or partial external uninstall.
     /// - Valid orphaned AVD folder -> auto-recovered into `devices.db` and shown in the UI.
@@ -810,6 +966,9 @@ impl AppState {
         });
     }
     pub(crate) fn refresh(&self, misses: &mut std::collections::HashMap<String, u32>) -> Res<u64> {
+        if self.reconcile_orphans_on_startup() {
+            self.emit_devices_changed();
+        }
         let Ok(sdk) = self.sdk() else {
             return Ok(5);
         };

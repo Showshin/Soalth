@@ -167,15 +167,16 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "create_device",
-            "description": "Create a new Android virtual device (AVD) with hardware GPU acceleration and smart RAM/CPU defaults.",
+            "description": "Create a new Android virtual device (AVD) managed by Soalth with hardware GPU acceleration and smart RAM/CPU defaults.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Display name for the new device (letters, digits, underscores, spaces)." },
-                    "api_level": { "type": "integer", "description": "Android API level (e.g. 34 for Android 14)." },
+                    "api_level": { "type": "integer", "description": "Android major API level (e.g. 37 for Android 17, 36 for Android 16, 35 for Android 15)." },
+                    "api_id": { "type": "string", "description": "Optional exact SDK API segment (e.g. '37.2', '37.0', '36.1', '38.0-beta2')." },
                     "profile": { "type": "string", "description": "Optional hardware/fingerprint profile name (e.g. 'Google Pixel 9 Pro')." },
                     "abi": { "type": "string", "description": "Optional ABI override (defaults to host native ABI)." },
-                    "tag": { "type": "string", "description": "Optional system image tag (e.g. 'google_apis', 'google_apis_playstore')." },
+                    "tag": { "type": "string", "description": "Optional system image tag (e.g. 'google_apis', 'google_apis_playstore', 'google_apis_ps16k')." },
                     "ram_mb": { "type": "integer", "description": "RAM allocation in MB (e.g. 3072 or 4096)." },
                     "cpu_cores": { "type": "integer", "description": "Virtual CPU core count (e.g. 4)." }
                 },
@@ -186,12 +187,12 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "start_device",
-            "description": "Start a stopped Android virtual device and wait until ADB boot completes.",
+            "description": "Start a stopped Soalth-managed Android virtual device (always use this instead of running emulator.exe directly so UI, 60 FPS Display Popup, and library state stay synchronized).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Device ID to start." },
-                    "headless": { "type": "boolean", "description": "Start without a native OS emulator window (default false)." },
+                    "headless": { "type": "boolean", "description": "Start without opening Soalth's Display Popup window (default false)." },
                     "cold_boot": { "type": "boolean", "description": "Bypass Quick Boot snapshot and perform a clean cold boot (default false)." }
                 },
                 "required": ["id"],
@@ -229,7 +230,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "delete_device",
-            "description": "Move a stopped Android virtual device to trash and unregister it.",
+            "description": "Permanently delete a stopped Android virtual device, its disk folder, and its AVD registration.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -665,7 +666,12 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             if let Some(st) = filter {
                 list.retain(|d| d.status.eq_ignore_ascii_case(st));
             }
-            Ok(tool_json(&json!({ "devices": list, "count": list.len() })))
+            let external = state.discover_external_avds();
+            let mut payload = json!({ "devices": list, "count": list.len() });
+            if !external.is_empty() {
+                payload["external_emulators"] = json!(external);
+            }
+            Ok(tool_json(&payload))
         }
         "get_device" => {
             let id = require_str(args, "id")?;
@@ -1146,7 +1152,7 @@ async fn handle_rpc_message(state: Arc<AppState>, msg: Value) -> (Option<Value>,
                     "name": "soalth",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Soalth native Android Emulator Studio MCP server. Start a device with start_device, inspect screens with screenshot/ui_tree, and drive UI with tap/swipe/input_text/press_key."
+                "instructions": "Soalth native Android Emulator Studio MCP server. Always create, start, and stop AVDs via Soalth MCP tools (list_devices, create_device, start_device, stop_device) instead of invoking emulator.exe directly so the Soalth UI, library database, and 60 FPS Display Popup remain synchronized."
             });
             (Some(jsonrpc_ok(req_id, result)), Some(sid))
         }

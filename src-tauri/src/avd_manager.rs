@@ -69,7 +69,10 @@ pub fn register_avd_at_path(avd_name: &str, avd_dir: &Path) -> Result<(), String
     fs::create_dir_all(path.parent().unwrap()).map_err(crate::device::error)?;
     let target_line = fs::read_to_string(avd_dir.join("config.ini"))
         .ok()
-        .and_then(|c| crate::library::api_from_ini(&c).ok())
+        .and_then(|c| {
+            crate::library::api_id_from_ini(&c)
+                .or_else(|| crate::library::api_from_ini(&c).ok().map(|a| a.to_string()))
+        })
         .map(|api| format!("target=android-{api}\n"))
         .unwrap_or_default();
     let content = format!(
@@ -148,12 +151,62 @@ fn read_tag_display(source_props: &Path, tag: &str) -> String {
     }
     match tag {
         "google_apis" => "Google APIs".into(),
+        "google_apis_ps16k" => "Google APIs (16 KB Page Size)".into(),
         "google_apis_playstore" => "Google Play".into(),
+        "google_apis_playstore_ps16k" => "Google Play (16 KB Page Size)".into(),
         "default" => "Default Android System Image".into(),
         "google_atd" => "Google APIs ATD".into(),
         "aosp_atd" => "AOSP ATD".into(),
         other => other.into(),
     }
+}
+
+/// Resolve the exact SDK `android-<api_id>` folder name for a requested `(api_level, api_id)`.
+/// If `api_id` is omitted, prefers `android-{api_level}` if installed, otherwise picks the highest
+/// installed minor version matching `api_level` (e.g. `37.2` or `37.0` when `api_level == 37`).
+fn resolve_installed_api_id(
+    sdk_path: &Path,
+    api_level: u8,
+    api_id: Option<&str>,
+    tag: &str,
+    abi: &str,
+) -> String {
+    if let Some(explicit) = api_id.map(str::trim).filter(|s| !s.is_empty()) {
+        return explicit.to_string();
+    }
+    let exact = api_level.to_string();
+    if sdk_path
+        .join("system-images")
+        .join(format!("android-{exact}"))
+        .join(tag)
+        .join(abi)
+        .join("source.properties")
+        .is_file()
+    {
+        return exact;
+    }
+    let mut candidates: Vec<String> = Vec::new();
+    if let Ok(entries) = fs::read_dir(sdk_path.join("system-images")) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if let Some((major, id)) = crate::downloader::parse_api_segment(&name) {
+                if major == api_level
+                    && entry
+                        .path()
+                        .join(tag)
+                        .join(abi)
+                        .join("source.properties")
+                        .is_file()
+                {
+                    candidates.push(id);
+                }
+            }
+        }
+    }
+    candidates.sort_by(|a, b| {
+        crate::downloader::api_id_sort_key(b).cmp(&crate::downloader::api_id_sort_key(a))
+    });
+    candidates.into_iter().next().unwrap_or(exact)
 }
 
 /// Fast pure-Rust AVD creation (<20ms, zero JVM startup) when the system image is already
@@ -163,7 +216,7 @@ fn create_avd_native(
     sdk_path: &Path,
     avd_name: &str,
     avd_path: &Path,
-    api_level: u8,
+    api_id: &str,
     abi: &str,
     tag: &str,
     width: u16,
@@ -176,10 +229,10 @@ fn create_avd_native(
     gpu_enabled: &str,
     hardware_keyboard: bool,
 ) -> Result<(), String> {
-    let sys_img_rel = format!("system-images/android-{api_level}/{tag}/{abi}/");
+    let sys_img_rel = format!("system-images/android-{api_id}/{tag}/{abi}/");
     let sys_img_dir = sdk_path
         .join("system-images")
-        .join(format!("android-{api_level}"))
+        .join(format!("android-{api_id}"))
         .join(tag)
         .join(abi);
     let source_props = sys_img_dir.join("source.properties");
@@ -205,7 +258,7 @@ fn create_avd_native(
         _ => "x86_64",
     };
     let tag_display = read_tag_display(&source_props, tag);
-    let play_store = if tag == "google_apis_playstore" {
+    let play_store = if tag == "google_apis_playstore" || tag == "google_apis_playstore_ps16k" {
         "true"
     } else {
         "false"
@@ -277,7 +330,7 @@ fn create_avd_native(
 
     fs::create_dir_all(pointer_path.parent().unwrap()).map_err(crate::device::error)?;
     let pointer_content = format!(
-        "avd.ini.encoding=UTF-8\npath={}\ntarget=android-{api_level}\n",
+        "avd.ini.encoding=UTF-8\npath={}\ntarget=android-{api_id}\n",
         avd_path.display()
     );
     if let Err(e) = fs::File::create_new(&pointer_path)
@@ -296,6 +349,7 @@ pub fn create_avd(
     device_id: &str,
     display_name: &str,
     api_level: u8,
+    api_id: Option<&str>,
     abi: &str,
     tag: &str,
     fingerprint_profile: Option<String>,
@@ -308,8 +362,9 @@ pub fn create_avd(
 ) -> Result<Device, String> {
     let avd_name = format!("soalth_{}", device_id);
     let avd_path = devices_dir.join(device_id);
+    let resolved_api_id = resolve_installed_api_id(sdk_path, api_level, api_id, tag, abi);
 
-    // Apply optimal hardware configuration so Android 13/14/15 QHD+ AVDs never boot
+    // Apply optimal hardware configuration so Android 13–18 QHD+ AVDs never boot
     // with 1536M RAM or GPU disabled, while keeping CPU/RAM capped safely for host health.
     let ram_mb = hw_opts
         .ram_mb
@@ -341,7 +396,7 @@ pub fn create_avd(
         sdk_path,
         &avd_name,
         &avd_path,
-        api_level,
+        &resolved_api_id,
         abi,
         tag,
         lcd_w,
@@ -373,7 +428,7 @@ pub fn create_avd(
     }
 
     let avdmanager = sdk::get_avdmanager_path(sdk_path);
-    let package = format!("system-images;android-{};{};{}", api_level, tag, abi);
+    let package = format!("system-images;android-{};{};{}", resolved_api_id, tag, abi);
     let device_def = pick_device_id(sdk_path);
 
     let avd_path_str = avd_path
