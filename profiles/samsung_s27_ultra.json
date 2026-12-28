@@ -1,0 +1,19 @@
+{
+  "name": "Samsung S27 Ultra",
+  "brand": "samsung",
+  "model": "SM-S958B",
+  "manufacturer": "samsung",
+  "device": "b7q",
+  "fingerprint": "samsung/b7qxxx/b7q:17/CP2A.260605.021.A1/S958BXXU1CZA2:user/release-keys",
+  "dpi": 500,
+  "resolution_w": 1440,
+  "resolution_h": 3120,
+  "imei": "355717605522291",
+  "imei2": "358680043351581",
+  "meid": "91991315891093",
+  "phone_number": "+447459344083",
+  "sim_operator": "23430",
+  "sim_operator_name": "EE",
+  "sim_country": "gb",
+  "sim_serial": "8944169253612315870"
+}

@@ -10,7 +10,7 @@ Built with **Rust**, **Tauri 2**, and **React** — engineered for 60 FPS GPU di
 <p>
   <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/v/release/Showshin/Soalth?style=for-the-badge&label=Release&labelColor=18181b&color=e85d3a" alt="Latest Release" /></a>
   <a href="https://github.com/Showshin/Soalth/releases"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=27272a" alt="Total Downloads" /></a>
-  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?branch=v1.2.1&style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
+  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?branch=v1.2.2&style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
 </p>
 
 <p>
@@ -67,14 +67,14 @@ The primary workspace pairs a slim navigation rail (`Devices`, `Grid`, `Workspac
 
 ### Device Provisioning & Smart Hardware Defaults
 
-Create configured Android Virtual Devices in two focused steps: search across **66 preloaded hardware profiles**, select an Android system image, and launch with safe, high-performance defaults (`4 GB RAM`, hardware GPU acceleration, Quick Boot enabled).
+Create configured Android Virtual Devices in two focused steps: search across **78 preloaded hardware profiles**, select an Android system image, and launch with safe, high-performance defaults (`4 GB RAM`, hardware GPU acceleration, Quick Boot enabled).
 
 <table>
   <tr>
     <td align="center" width="50%">
       <img src="screenshots/create-device.png" alt="Soalth New Device — Profile Selection" />
       <br />
-      <sub><strong>Step 1 — Device Profile</strong> — Filter 66 preloaded device fingerprints or define a custom profile</sub>
+      <sub><strong>Step 1 — Device Profile</strong> — Filter 78 preloaded device fingerprints or define a custom profile</sub>
     </td>
     <td align="center" width="50%">
       <img src="screenshots/hardware-config.png" alt="Soalth New Device — System and Hardware" />
@@ -128,7 +128,7 @@ Interact with running Android devices at **60 FPS** through a WebGL2-accelerated
 
 ### Full Device Toolkit
 - **60 FPS GPU Display Studio & Pixel-Accurate `<1 ms` Input**: Native Rust HTTP/2 gRPC (`EmulatorController`) streaming hub feeding a zero-copy WebGL2 `<canvas>` shared across the Display tab, DPI-safe Detached Popup, and Grid. Uses exact `object-fit: contain` coordinate mapping with letterbox rejection, multiplexed HTTP/2 gRPC `sendTouch` / `sendKey` (`<1 ms`) over a zero-SQLite keep-alive loopback FIFO input queue (with `scrcpy-server v5.2` / `monkey` / `adb` fallbacks), honest round-trip input latency telemetry (`Touch X ms`), WebCodecs H.264 / RAW fallbacks, full host keyboard/Unicode input, vertical hardware button rail, and inline Text / Deep Link injection.
-- **66 Preloaded Fingerprint Profiles**: Search, create, and delete hardware profiles plus live ADB spoofing for IMEI / IMEI2, MEID, phone number, ICCID, IMSI, SIM country/operator/MCC/MNC, Android ID, Wi-Fi / Bluetooth MAC, serial, timezone, locale, and initial GPS. Profiles created through MCP apply their fingerprint and identity automatically (coherent timezone/locale/phone defaults, non-empty device/Bluetooth names and `ro.carrier`).
+- **78 Preloaded Fingerprint Profiles**: Search, create, and delete hardware profiles plus live ADB spoofing for IMEI / IMEI2, MEID, phone number, ICCID, IMSI, SIM country/operator/MCC/MNC, Android ID, Wi-Fi / Bluetooth MAC, serial, timezone, locale, and initial GPS. Profiles created through MCP apply their fingerprint and identity automatically (coherent timezone/locale/phone defaults, non-empty device/Bluetooth names and `ro.carrier`).
 - **Command Deck & Lifecycle**: Quick Boot, Cold Boot, Snapshots, Clone, `.tar.gz` Export/Import, File Explorer, Mock GPS, ADB Root / Magisk Root / Hide Root, CA cert & Proxy setup, Screen Captures, Logcat, and a local REST API ([`openapi.json`](openapi.json)).
 
 ---

@@ -2,6 +2,12 @@
 
 All notable changes to **Soalth** are documented in this file.
 
+## [1.2.2] — 2026-12-28
+
+### Highlights
+- **Bundled Profiles for Android 16, 17 & 18**: Added 12 preloaded device profiles covering API 36 (Android 16), API 37 (Android 17), and API 38 (Android 18 Beta 2) with full hardware, fingerprint, identity, and SIM defaults. Fingerprint release mapping now resolves Android 17/18 to API 37/38 so new profiles automatically select matching system images, bringing the bundled library to 78 profiles.
+- **Default WiX Installer UI**: Restored the stock WiX wizard for Windows MSI installers (removed custom banner/dialog artwork) so all installer pages remain readable and properly aligned.
+
 ## [1.2.1] — 2026-12-28
 
 ### Highlights

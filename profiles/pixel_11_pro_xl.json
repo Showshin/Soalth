@@ -1,0 +1,19 @@
+{
+  "name": "Pixel 11 Pro XL",
+  "brand": "google",
+  "model": "Pixel 11 Pro XL",
+  "manufacturer": "Google",
+  "device": "heron",
+  "fingerprint": "google/heron/heron:17/CP1A.260805.007/15678901:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 1344,
+  "resolution_h": 2992,
+  "imei": "356365303977273",
+  "imei2": "356341457427613",
+  "meid": "44027557759083",
+  "phone_number": "+14162703770",
+  "sim_operator": "302720",
+  "sim_operator_name": "Rogers",
+  "sim_country": "ca",
+  "sim_serial": "8930299492824613417"
+}

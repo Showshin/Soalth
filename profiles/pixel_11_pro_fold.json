@@ -1,0 +1,19 @@
+{
+  "name": "Pixel 11 Pro Fold",
+  "brand": "google",
+  "model": "Pixel 11 Pro Fold",
+  "manufacturer": "Google",
+  "device": "kingfisher",
+  "fingerprint": "google/kingfisher/kingfisher:18/DP1A.261105.003/16789012:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 2076,
+  "resolution_h": 2152,
+  "imei": "358186644832870",
+  "imei2": "353382766457258",
+  "meid": "49142239614618",
+  "phone_number": "+16171887606",
+  "sim_operator": "311480",
+  "sim_operator_name": "Verizon",
+  "sim_country": "us",
+  "sim_serial": "8914850537116244767"
+}

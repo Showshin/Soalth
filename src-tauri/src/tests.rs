@@ -233,8 +233,12 @@ fn cancel_copy() {
 #[test]
 fn profiles() {
     let profiles = fingerprint::list_profiles(&PathBuf::from("../profiles"));
-    assert_eq!(profiles.len(), 66);
-    assert!(profiles.iter().all(|p| fingerprint::api_level(p).is_some()))
+    assert_eq!(profiles.len(), 78);
+    assert!(profiles.iter().all(|p| fingerprint::api_level(p).is_some()));
+    for level in 36..=38 {
+        let found = profiles.iter().any(|p| fingerprint::api_level(p) == Some(level));
+        assert!(found, "missing bundled profile for API {level}");
+    }
 }
 #[test]
 fn package_selection() {

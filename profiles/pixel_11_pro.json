@@ -1,0 +1,19 @@
+{
+  "name": "Pixel 11 Pro",
+  "brand": "google",
+  "model": "Pixel 11 Pro",
+  "manufacturer": "Google",
+  "device": "gull",
+  "fingerprint": "google/gull/gull:17/CP1A.260805.007/15678901:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 1280,
+  "resolution_h": 2856,
+  "imei": "350547276147911",
+  "imei2": "358172335836800",
+  "meid": "72241701444767",
+  "phone_number": "+12068912846",
+  "sim_operator": "311480",
+  "sim_operator_name": "Verizon",
+  "sim_country": "us",
+  "sim_serial": "8914897973317683238"
+}

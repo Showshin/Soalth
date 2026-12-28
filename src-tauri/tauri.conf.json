@@ -1,6 +1,6 @@
 {
   "productName": "Soalth",
-  "version": "1.2.1",
+  "version": "1.2.2",
   "identifier": "com.soalth.manager",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -40,7 +40,7 @@
     ],
     "category": "DeveloperTool",
     "shortDescription": "Cross-platform Android Emulator Manager",
-    "longDescription": "Create, manage & spoof Android Virtual Devices with 66 pre-loaded device profiles. Built with Tauri 2 + React + Rust.",
+    "longDescription": "Create, manage & spoof Android Virtual Devices with 78 pre-loaded device profiles. Built with Tauri 2 + React + Rust.",
     "macOS": {
       "minimumSystemVersion": "12.0"
     },

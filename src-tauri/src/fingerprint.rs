@@ -162,7 +162,7 @@ pub fn boot_props(profile: &FingerprintProfile) -> Vec<(String, String)> {
     props
 }
 
-/// Map the fingerprint's Android release to its API level (Android 10..15 → 29..35).
+/// Map the fingerprint's Android release to its API level (Android 10..18 → 29..38).
 /// Used to keep the system image's API level consistent with the spoofed
 /// fingerprint — a mismatch between SDK_INT and the fingerprint release is a
 /// detection signal, so the image is chosen to match the profile.
@@ -183,6 +183,8 @@ pub fn api_level(profile: &FingerprintProfile) -> Option<u8> {
         "14" => Some(34),
         "15" => Some(35),
         "16" => Some(36),
+        "17" => Some(37),
+        "18" => Some(38),
         _ => None,
     }
 }

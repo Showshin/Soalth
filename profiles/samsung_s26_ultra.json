@@ -1,0 +1,19 @@
+{
+  "name": "Samsung S26 Ultra",
+  "brand": "samsung",
+  "model": "SM-S948B",
+  "manufacturer": "samsung",
+  "device": "b6q",
+  "fingerprint": "samsung/b6qxxx/b6q:16/BP2A.250605.031.A3/S948BXXU1BYB3:user/release-keys",
+  "dpi": 500,
+  "resolution_w": 1440,
+  "resolution_h": 3120,
+  "imei": "351340446563608",
+  "imei2": "350068842981451",
+  "meid": "78545696992279",
+  "phone_number": "+447718872491",
+  "sim_operator": "23415",
+  "sim_operator_name": "Vodafone UK",
+  "sim_country": "gb",
+  "sim_serial": "8944186532837678146"
+}

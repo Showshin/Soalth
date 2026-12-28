@@ -1,0 +1,19 @@
+{
+  "name": "Pixel 10a",
+  "brand": "google",
+  "model": "Pixel 10a",
+  "manufacturer": "Google",
+  "device": "stallion",
+  "fingerprint": "google/stallion/stallion:18/DP1A.261105.003/16789012:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 1080,
+  "resolution_h": 2424,
+  "imei": "359293966525840",
+  "imei2": "354032403356020",
+  "meid": "84340691170256",
+  "phone_number": "+13054268724",
+  "sim_operator": "310260",
+  "sim_operator_name": "T-Mobile",
+  "sim_country": "us",
+  "sim_serial": "8901292793717014156"
+}

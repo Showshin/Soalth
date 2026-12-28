@@ -1,0 +1,19 @@
+{
+  "name": "Pixel 10 Pro XL",
+  "brand": "google",
+  "model": "Pixel 10 Pro XL",
+  "manufacturer": "Google",
+  "device": "mustang",
+  "fingerprint": "google/mustang/mustang:16/BP3A.250905.014/13579246:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 1344,
+  "resolution_h": 2992,
+  "imei": "356955820011422",
+  "imei2": "354751969559517",
+  "meid": "32595678893090",
+  "phone_number": "+16467201338",
+  "sim_operator": "311480",
+  "sim_operator_name": "Verizon",
+  "sim_country": "us",
+  "sim_serial": "8914835975938120673"
+}

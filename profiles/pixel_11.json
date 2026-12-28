@@ -1,0 +1,19 @@
+{
+  "name": "Pixel 11",
+  "brand": "google",
+  "model": "Pixel 11",
+  "manufacturer": "Google",
+  "device": "pipit",
+  "fingerprint": "google/pipit/pipit:17/CP1A.260805.007/15678901:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 1080,
+  "resolution_h": 2424,
+  "imei": "356867332113168",
+  "imei2": "359557182448916",
+  "meid": "28602836441836",
+  "phone_number": "+13126791080",
+  "sim_operator": "310260",
+  "sim_operator_name": "T-Mobile",
+  "sim_country": "us",
+  "sim_serial": "8901217077243473893"
+}

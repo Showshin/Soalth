@@ -1,0 +1,19 @@
+{
+  "name": "Samsung Galaxy Z Fold8",
+  "brand": "samsung",
+  "model": "SM-F968B",
+  "manufacturer": "samsung",
+  "device": "q8q",
+  "fingerprint": "samsung/q8qxxx/q8q:18/DP1A.261105.003/F968BXXU1AZA1:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 1968,
+  "resolution_h": 2184,
+  "imei": "357679070748942",
+  "imei2": "352923314333888",
+  "meid": "68883952654474",
+  "phone_number": "+447887672080",
+  "sim_operator": "23410",
+  "sim_operator_name": "O2 UK",
+  "sim_country": "gb",
+  "sim_serial": "8944172743509508764"
+}

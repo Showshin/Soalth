@@ -1,0 +1,19 @@
+{
+  "name": "Pixel 10",
+  "brand": "google",
+  "model": "Pixel 10",
+  "manufacturer": "Google",
+  "device": "frankel",
+  "fingerprint": "google/frankel/frankel:16/BP3A.250905.014/13579246:user/release-keys",
+  "dpi": 420,
+  "resolution_w": 1080,
+  "resolution_h": 2424,
+  "imei": "359032581435864",
+  "imei2": "355841728687896",
+  "meid": "52139810693562",
+  "phone_number": "+14155926199",
+  "sim_operator": "310260",
+  "sim_operator_name": "T-Mobile",
+  "sim_country": "us",
+  "sim_serial": "8901268662879112114"
+}
