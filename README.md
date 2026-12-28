@@ -125,6 +125,7 @@ Interact with running Android devices at **60 FPS** through a WebGL2-accelerated
 - **Stale Lock Recovery & Crash-Free Stop**: Probes `multiinstance.lock` with OS-level exclusive locking (`fs2`), cleans unlocked stale locks before boot, detaches active display streams prior to shutdown (`-no-snapshot-save`), and sweeps unresponsive QEMU process trees cleanly.
 - **Non-Blocking Concurrency & Zero-Spawn Stats**: Per-device locking, adaptive background polling, and direct ADB `/proc/stat` + `/proc/meminfo` CPU/RAM telemetry.
 - **Delete All Data Wizard**: Selectively clear Soalth data, AVDs, caches, or logs from **Settings → Delete All Data** with space preview and confirmation while keeping the app responsive.
+- **Resilient MSI Upgrades**: Pins the WiX `UpgradeCode` and sets `IgnoreRemoveFailure` in the custom MSI template, so upgrades still install over broken or orphaned previous Windows Installer registrations (Error 1714 / 1612).
 
 ### Full Device Toolkit
 - **60 FPS GPU Display Studio & Pixel-Accurate `<1 ms` Input**: Native Rust HTTP/2 gRPC (`EmulatorController`) streaming hub feeding a zero-copy WebGL2 `<canvas>` shared across the Display tab, DPI-safe Detached Popup, and Grid. Uses exact `object-fit: contain` coordinate mapping with letterbox rejection, multiplexed HTTP/2 gRPC `sendTouch` / `sendKey` (`<1 ms`) over a zero-SQLite keep-alive loopback FIFO input queue (with `scrcpy-server v5.2` / `monkey` / `adb` fallbacks), honest round-trip input latency telemetry (`Touch X ms`), WebCodecs H.264 / RAW fallbacks, full host keyboard/Unicode input, vertical hardware button rail, and inline Text / Deep Link injection.
@@ -142,6 +143,8 @@ Download the installer for your platform from the [Latest Release](https://githu
 | **Windows (x64)** | [`Soalth_x64_en-US.msi`](https://github.com/Showshin/Soalth/releases/latest/download/Soalth_x64_en-US.msi) | Run the MSI installer, then launch **Soalth** and open **Workspace** to verify or install Android SDK tools. |
 | **macOS (Apple Silicon)** | [`Soalth_aarch64.dmg`](https://github.com/Showshin/Soalth/releases/latest/download/Soalth_aarch64.dmg) | Open the `.dmg` and drag **Soalth** to Applications. |
 | **Linux (x64)** | [`soalth_amd64.deb`](https://github.com/Showshin/Soalth/releases/latest/download/soalth_amd64.deb) / [`soalth_amd64.AppImage`](https://github.com/Showshin/Soalth/releases/latest/download/soalth_amd64.AppImage) | Install via `sudo apt install ./soalth_amd64.deb` or run the `.AppImage` directly. |
+
+> **Windows MSI note:** Prefer **Settings → Apps** or `msiexec /x` to uninstall Soalth cleanly. Starting with **v1.2.3**, the installer keeps a fixed `UpgradeCode` and ignores failed removal of a broken previous registration, so upgrades are not blocked by leftover Windows Installer state (Error 1714 / 1612).
 
 ---
 
