@@ -236,7 +236,9 @@ fn profiles() {
     assert_eq!(profiles.len(), 78);
     assert!(profiles.iter().all(|p| fingerprint::api_level(p).is_some()));
     for level in 36..=38 {
-        let found = profiles.iter().any(|p| fingerprint::api_level(p) == Some(level));
+        let found = profiles
+            .iter()
+            .any(|p| fingerprint::api_level(p) == Some(level));
         assert!(found, "missing bundled profile for API {level}");
     }
 }
