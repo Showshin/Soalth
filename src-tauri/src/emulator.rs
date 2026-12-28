@@ -73,6 +73,10 @@ pub fn apply_sdk_env(cmd: &mut Command, sdk: &Path) {
 }
 
 pub fn adb(sdk: &Path, args: &[&str], secs: u64) -> Res<Vec<u8>> {
+    adb_with_timeout(sdk, args, Duration::from_secs(secs))
+}
+
+pub fn adb_with_timeout(sdk: &Path, args: &[&str], timeout: Duration) -> Res<Vec<u8>> {
     use std::io::Read;
     let mut cmd = sdk::new_command(sdk::get_adb_path(sdk));
     apply_sdk_env(&mut cmd, sdk);
@@ -91,13 +95,10 @@ pub fn adb(sdk: &Path, args: &[&str], secs: u64) -> Res<Vec<u8>> {
     }
     let out = drain(child.stdout.take().unwrap());
     let stderr = drain(child.stderr.take().unwrap());
-    let Some(status) = child
-        .wait_timeout(Duration::from_secs(secs))
-        .map_err(error)?
-    else {
+    let Some(status) = child.wait_timeout(timeout).map_err(error)? else {
         let _ = child.kill();
         let _ = child.wait();
-        return Err("ADB timeout".into());
+        return Err(format!("ADB timeout after {}ms", timeout.as_millis()));
     };
     let bytes = out.join().map_err(|_| "ADB output")??;
     let err = stderr.join().map_err(|_| "ADB error")??;

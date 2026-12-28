@@ -1,9 +1,19 @@
 use crate::paths;
 use crate::sdk;
 use std::path::PathBuf;
+use std::time::Duration;
 
 pub fn shell(sdk_path: &std::path::Path, serial: &str, cmd: &str) -> Result<String, String> {
-    let out = crate::emulator::adb(sdk_path, &["-s", serial, "shell", cmd], 60)?;
+    shell_timeout(sdk_path, serial, cmd, Duration::from_secs(60))
+}
+
+pub fn shell_timeout(
+    sdk_path: &std::path::Path,
+    serial: &str,
+    cmd: &str,
+    timeout: Duration,
+) -> Result<String, String> {
+    let out = crate::emulator::adb_with_timeout(sdk_path, &["-s", serial, "shell", cmd], timeout)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
@@ -100,15 +110,71 @@ pub fn install_apk(
     serial: &str,
     apk_path: &str,
 ) -> Result<String, String> {
+    install_apk_opts(sdk_path, serial, apk_path, true)
+}
+
+/// Install a single `.apk`, or all split APKs inside a `.apkm`/`.xapk` archive.
+/// `replace = true` passes `-r` so an existing app keeps its data when signatures match.
+pub fn install_apk_opts(
+    sdk_path: &std::path::Path,
+    serial: &str,
+    apk_path: &str,
+    replace: bool,
+) -> Result<String, String> {
     let adb = sdk::get_adb_path(sdk_path);
-    let output = sdk::new_command(&adb)
-        .args(["-s", serial, "install", "-r", apk_path])
-        .output()
-        .map_err(|e| format!("ADB error: {}", e))?;
+    let lower = apk_path.to_ascii_lowercase();
+    let output = if lower.ends_with(".xapk") || lower.ends_with(".apkm") {
+        let file = std::fs::File::open(apk_path)
+            .map_err(|e| format!("Cannot open {apk_path}: {e}"))?;
+        let mut archive =
+            zip::ZipArchive::new(file).map_err(|e| format!("Invalid .xapk/.apkm archive: {e}"))?;
+        let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
+        let mut apks = Vec::new();
+        for i in 0..archive.len() {
+            let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
+            if entry.is_dir() || !entry.name().to_ascii_lowercase().ends_with(".apk") {
+                continue;
+            }
+            let target = tmp.path().join(format!("split_{}.apk", apks.len()));
+            let mut out = std::fs::File::create(&target).map_err(|e| e.to_string())?;
+            std::io::copy(&mut entry, &mut out).map_err(|e| e.to_string())?;
+            apks.push(target.to_string_lossy().into_owned());
+        }
+        if apks.is_empty() {
+            return Err("Archive contains no .apk files".into());
+        }
+        let mut args: Vec<String> = vec![
+            "-s".into(),
+            serial.into(),
+            "install-multiple".into(),
+        ];
+        if replace {
+            args.push("-r".into());
+        }
+        args.extend(apks);
+        sdk::new_command(&adb)
+            .args(&args)
+            .output()
+            .map_err(|e| format!("ADB error: {e}"))?
+    } else {
+        let mut cmd = sdk::new_command(&adb);
+        cmd.args(["-s", serial, "install"]);
+        if replace {
+            cmd.arg("-r");
+        }
+        cmd.arg(apk_path)
+            .output()
+            .map_err(|e| format!("ADB error: {e}"))?
+    };
     if output.status.success() {
         Ok(String::from_utf8_lossy(&output.stdout).to_string())
     } else {
-        Err(String::from_utf8_lossy(&output.stderr).to_string())
+        Err(format!(
+            "ADB install failed ({}): {} {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr).trim(),
+            String::from_utf8_lossy(&output.stdout).trim(),
+        ))
     }
 }
 

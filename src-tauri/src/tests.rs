@@ -1024,6 +1024,10 @@ fn mcp_input_sanitizers_and_validators() {
         "hello%sworld"
     );
     assert_eq!(mcp::format_adb_input_text("a&b;c").unwrap(), "a\\&b\\;c");
+    assert_eq!(
+        mcp::format_adb_input_text("User@Gmail.com! #1").unwrap(),
+        "User@Gmail.com\\!%s\\#1"
+    );
     assert!(mcp::format_adb_input_text("").is_err());
     assert!(mcp::format_adb_input_text("bad\nline").is_err());
 
@@ -1041,6 +1045,61 @@ fn mcp_input_sanitizers_and_validators() {
     );
     assert!(mcp::validate_open_url("not-a-url").is_err());
     assert!(mcp::validate_open_url("https://a.com';id").is_err());
+}
+
+#[test]
+fn mcp_ui_tree_parser_screenshot_metadata_and_package_detection() {
+    let xml = r#"<?xml version="1.0" encoding="UTF-8"?>
+    <hierarchy rotation="0">
+      <node text="Theme" resource-id="com.chess:id/theme" class="android.widget.TextView" package="com.chess" checkable="false" checked="false" clickable="false" bounds="[10,20][110,80]">
+        <node text="Sound" content-desc="Sound toggle" resource-id="com.chess:id/sound" class="android.widget.Switch" package="com.chess" checkable="true" checked="true" clickable="true" bounds="[0,100][200,200]" />
+      </node>
+    </hierarchy>"#;
+    let nodes = mcp::parse_ui_nodes(xml);
+    assert_eq!(nodes.len(), 2);
+    assert_eq!(nodes[0].center(), (60, 50));
+    assert_eq!(nodes[0].to_json()["bounds"]["right"], 110);
+    assert_eq!(nodes[1].resource_id, "com.chess:id/sound");
+    assert!(nodes[1].clickable && nodes[1].checkable && nodes[1].checked);
+    assert_eq!(mcp::filter_ui_nodes(nodes.clone(), "", true).len(), 1);
+    assert_eq!(
+        mcp::filter_ui_nodes(nodes.clone(), "theme|switch", false).len(),
+        2
+    );
+    assert_eq!(
+        mcp::filter_ui_nodes(nodes, "sound toggle", false)[0].text,
+        "Sound"
+    );
+    assert_eq!(mcp::parse_bounds("[10,20][110,80]"), Some((10, 20, 110, 80)));
+
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    png.extend_from_slice(&[0u8; 8]);
+    png.extend_from_slice(&900u32.to_be_bytes());
+    png.extend_from_slice(&1950u32.to_be_bytes());
+    assert_eq!(mcp::png_dimensions(&png), Some((900, 1950)));
+    assert_eq!(mcp::png_dimensions(b"not-a-png"), None);
+
+    let before = mcp::parse_package_paths(
+        "package:/data/app/a/base.apk=com.one\npackage:/data/app/b/base.apk=com.two\n",
+    );
+    let after_update = mcp::parse_package_paths(
+        "package:/data/app/a/base.apk=com.one\npackage:/data/app/b2/base.apk=com.two\n",
+    );
+    assert_eq!(
+        mcp::detect_installed_package(Some(&before), Some(&after_update)).as_deref(),
+        Some("com.two")
+    );
+    let after_new = mcp::parse_package_paths(
+        "package:/data/app/a/base.apk=com.one\npackage:/data/app/b/base.apk=com.two\npackage:/data/app/c/base.apk=com.three\n",
+    );
+    assert_eq!(
+        mcp::detect_installed_package(Some(&before), Some(&after_new)).as_deref(),
+        Some("com.three")
+    );
+    assert_eq!(
+        mcp::detect_installed_package(Some(&before), None),
+        None
+    );
 }
 
 #[test]
@@ -2133,8 +2192,6 @@ fn grpc_touch_key_encoders_scaling_and_avd_lcd_size() {
     let key_pkt = display_stream::encode_grpc_key_event("GoHome");
     assert_eq!(key_pkt[0], 0);
     assert!(key_pkt.windows(6).any(|w| w == b"GoHome"));
-    let txt_pkt = display_stream::encode_grpc_text_event("hello@123");
-    assert!(txt_pkt.windows(9).any(|w| w == b"hello@123"));
 
     // 3. Physical coordinate scaling (half-res -> full-res, QHD, landscape, clamping)
     // 270 / 539 * 1079 = 540.501 -> 541; 1104 / 1199 * 2399 = 2208.921 -> 2209
@@ -3160,7 +3217,7 @@ async fn mcp_exposes_identity_schema_new_tools_and_parameter_aliases() {
     )
     .await;
     let tools = list_res["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 25);
+    assert_eq!(tools.len(), 29);
     let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
     let props = &tool("create_device")["inputSchema"]["properties"];
     for key in [
@@ -3197,7 +3254,17 @@ async fn mcp_exposes_identity_schema_new_tools_and_parameter_aliases() {
     assert!(tool("get_logcat")["inputSchema"]["properties"]["clear"].is_object());
     assert!(tool("get_logcat")["inputSchema"]["properties"]["grep"].is_object());
     assert!(tool("adb_shell")["inputSchema"]["properties"]["command"].is_object());
+    assert!(tool("adb_shell")["inputSchema"]["properties"]["timeout_ms"].is_object());
     assert!(tool("install_apk")["inputSchema"]["properties"]["path"].is_object());
+    assert!(tool("install_apk")["inputSchema"]["properties"]["replace"].is_object());
+    assert!(tool("screenshot")["inputSchema"]["properties"]["save_path"].is_object());
+    assert!(tool("ui_tree")["inputSchema"]["properties"]["compact"].is_object());
+    assert!(tool("ui_tree")["inputSchema"]["properties"]["clickable_only"].is_object());
+    assert!(tool("ui_tree")["inputSchema"]["properties"]["filter"].is_object());
+    assert!(tool("tap_text").is_object());
+    assert!(tool("tap_resource_id").is_object());
+    assert!(tool("wait_for_text").is_object());
+    assert!(tool("long_press").is_object());
 
     // get_device surfaces persisted identity.
     let get_res: Value = test::call_and_read_body_json(

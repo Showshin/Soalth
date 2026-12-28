@@ -10,7 +10,7 @@ Built with **Rust**, **Tauri 2**, and **React** — engineered for 60 FPS GPU di
 <p>
   <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/v/release/Showshin/Soalth?style=for-the-badge&label=Release&labelColor=18181b&color=e85d3a" alt="Latest Release" /></a>
   <a href="https://github.com/Showshin/Soalth/releases"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=27272a" alt="Total Downloads" /></a>
-  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?branch=v1.2.3&style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
+  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?branch=v1.2.4&style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
 </p>
 
 <p>
@@ -109,7 +109,7 @@ Interact with running Android devices at **60 FPS** through a WebGL2-accelerated
 
 ### Built-in MCP Server (AI Agent Ready)
 - **Native Rust Model Context Protocol (`2025-03-26` / `2024-11-05`)**: Dual transport — **Streamable HTTP** (`http://127.0.0.1:<port>/mcp` with Bearer token auth) and **native stdio bridge** (`soalth.exe --mcp-stdio`) with zero Node.js or Python dependencies.
-- **25 Structured Tools, 4 Resources & 2 Prompts**: Let Cursor, Claude Code, VS Code, Claude Desktop, or Antigravity list/create/start/stop AVDs, list and install SDK system images, capture native PNG screenshots, dump file-based `uiautomator` UI trees, tap/swipe/type, open Deep Links, inspect Logcat (line limit, alternation filter, clear), install APKs, wait for device readiness, and configure GPS/Proxy/Identity.
+- **29 Structured Tools, 4 Resources & 2 Prompts**: Let Cursor, Claude Code, VS Code, Claude Desktop, or Antigravity list/create/start/stop AVDs, list and install SDK system images, capture native PNG screenshots with dimension/scale metadata and optional `save_path`, dump raw or compact/filterable `uiautomator` UI trees, use `tap_text` / `tap_resource_id` / `wait_for_text` / `long_press` automation helpers, run `adb_shell` with configurable timeout diagnostics, inspect structured Logcat results (line limit, alternation filter, clear), install `.apk` or split `.apkm`/`.xapk` packages while preserving data (`replace=true`) and returning package/version info, wait for device readiness, and configure GPS/Proxy/Identity.
 - **First-Class Device Identity in `create_device`**: Supply IMEI/IMEI2, MEID, phone number, ICCID, IMSI, SIM operator/MCC/MNC/ISO country, Android ID, Wi-Fi/Bluetooth MAC, serial, model/brand/manufacturer/device, build fingerprint, timezone, locale, and initial GPS coordinates. Profile names (display or brand-prefixed) are resolved automatically, defaults stay coherent per profile/locale, and per-AVD values are seeded once and persisted (surfaced by `get_device`). On first boot Soalth patches partition `build.prop` files for non-Play-Store images, applies runtime settings/SIM DB/MAC/GPS, and reports `uiautomator` diagnostics clearly when a hierarchy dump fails.
 - **1-Click Client Config**: Copy ready-to-paste MCP configs directly from **Workspace**.
 

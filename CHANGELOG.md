@@ -2,6 +2,12 @@
 
 All notable changes to **Soalth** are documented in this file.
 
+## [1.2.4] — 2026-12-29
+
+### Highlights
+- **Layout-Safe Keyboard Input**: Removed the QEMU gRPC `sendKey(text)` route, which translated typed characters through a US keymap and produced wrong symbols on non-US Android layouts (for example `@`/`#` on en-GB devices). Text now uses guest-side scrcpy `KeyCharacterMap` injection or direct ADB `input text` fallback, and Studio forwards Unicode code points beyond the BMP (emoji).
+- **MCP Automation & Diagnostics**: Added compact/filterable `ui_tree` JSON nodes (with bounds, center, clickable, checkable, checked, selected state), `tap_text`, `tap_resource_id`, `wait_for_text`, and `long_press` helpers; screenshot now returns image/device dimensions, scale factors, and optional `save_path` file output; `adb_shell` accepts `timeout_ms`, retries transient failures once, and reports device status/boot state/command; `get_logcat` returns structured `{count, lines, cleared, filter, lines_requested}` JSON; `install_apk` exposes `replace` (data-preserving `-r`), supports `.apkm`/`.xapk` split archives, and returns package/version metadata.
+
 ## [1.2.3] — 2026-12-28
 
 ### Highlights

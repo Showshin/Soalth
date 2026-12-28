@@ -1023,11 +1023,14 @@ export function Screen({
     }
 
     // All printable characters (uppercase A-Z, lowercase a-z, 0-9, @, symbols, and Unicode via Shift/AltGr/IME)
-    if (e.key.length === 1 && !e.metaKey && (!e.ctrlKey || e.altKey)) {
-      const ch = e.key.charCodeAt(0);
-      if (ch >= 0x21 && ch !== 0x7f) {
-        e.preventDefault();
-        sendTextFast(e.key).catch((err) => notify(err, "error"));
+    if (!e.metaKey && (!e.ctrlKey || e.altKey)) {
+      const chars = Array.from(e.key);
+      if (chars.length === 1) {
+        const cp = chars[0].codePointAt(0) ?? 0;
+        if (cp >= 0x21 && cp !== 0x7f) {
+          e.preventDefault();
+          sendTextFast(chars[0]).catch((err) => notify(err, "error"));
+        }
       }
     }
   };

@@ -7,13 +7,15 @@ use crate::{
 };
 use actix_web::{web, HttpRequest, HttpResponse};
 use base64::Engine;
+use quick_xml::{events::Event, Reader};
 use rand::Rng;
 use serde_json::{json, Value};
 use std::{
-    collections::HashSet,
+    collections::{HashMap, HashSet},
     fs,
     path::PathBuf,
     sync::{Arc, Mutex, OnceLock},
+    time::{Duration, Instant},
 };
 
 pub const PROTOCOL_VERSION_LATEST: &str = "2025-03-26";
@@ -133,7 +135,7 @@ fn tool_error(msg: impl Into<String>) -> Value {
     })
 }
 
-/// Complete catalog of 25 native Soalth MCP tools.
+/// Complete catalog of 29 native Soalth MCP tools.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         // ── Lifecycle ──
@@ -288,11 +290,12 @@ pub fn tool_definitions() -> Vec<Value> {
         // ── Screen & UI Automation ──
         json!({
             "name": "screenshot",
-            "description": "Capture a live PNG screenshot of a running Android device and return it as a native MCP image block.",
+            "description": "Capture a live PNG screenshot of a running Android device and return it as a native MCP image block. Metadata reports image_width/image_height, device_width/device_height, scale_x/scale_y (tap = image coordinate * scale), and optional file_path when save_path is given.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Running device ID." }
+                    "id": { "type": "string", "description": "Running device ID." },
+                    "save_path": { "type": "string", "description": "Optional host path to save the PNG (alias: savePath). If an existing directory or a path ending with a slash is given, a timestamped .png file is created inside it." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -301,11 +304,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ui_tree",
-            "description": "Dump the current Android UI accessibility hierarchy (uiautomator XML) to inspect visible text, resource-ids, and exact tap bounds. Dumps to a device temp file and returns the XML (with uiautomator diagnostics if the dump fails).",
+            "description": "Dump the current Android UI accessibility hierarchy. Returns raw uiautomator XML by default; set compact=true (or use clickable_only/filter) to return compact JSON nodes with text, content_desc, resource_id, class, bounds, center, clickable, long_clickable, checkable, checked, enabled, focused, scrollable, selected.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Running device ID." }
+                    "id": { "type": "string", "description": "Running device ID." },
+                    "compact": { "type": "boolean", "description": "Return compact JSON nodes instead of raw XML (default false; forced true when clickable_only or filter is used)." },
+                    "clickable_only": { "type": "boolean", "description": "Only include clickable nodes (implies compact JSON). Alias: clickableOnly." },
+                    "filter": { "type": "string", "description": "Case-insensitive substring or `|`-separated alternatives matched against text, content-desc, resource-id, and class (implies compact JSON)." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -314,7 +320,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "tap",
-            "description": "Tap the Android screen at exact pixel coordinates (x, y).",
+            "description": "Tap the Android screen at exact device pixel coordinates (x, y). Use ui_tree bounds/center for exact coordinates.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -326,6 +332,49 @@ pub fn tool_definitions() -> Vec<Value> {
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": "tap_text",
+            "description": "Find a visible UI node by text or content-desc (exact case-insensitive match preferred, then substring) and tap the center of its bounds. Returns the matched node and coordinates.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Running device ID." },
+                    "text": { "type": "string", "description": "Text or content-desc to find and tap." }
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": "tap_resource_id",
+            "description": "Find a visible UI node by Android resource-id (full `pkg:id/name` or a suffix such as `name`) and tap the center of its bounds. Prefers clickable nodes.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Running device ID." },
+                    "resource_id": { "type": "string", "description": "Resource id to find and tap (e.g. `search_action_bar` or `com.android.settings:id/search_action_bar`). Alias: resourceId." }
+                },
+                "required": ["id", "resource_id"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": "wait_for_text",
+            "description": "Poll the UI hierarchy until a node with matching text or content-desc appears, then return the matched node and center coordinates. Fails with visible text hints on timeout.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Running device ID." },
+                    "text": { "type": "string", "description": "Text or content-desc to wait for (exact case-insensitive preferred, then substring)." },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 60000, "description": "Maximum wait time in milliseconds (default 10000). Alias: timeoutMs." }
+                },
+                "required": ["id", "text"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": true, "destructiveHint": false }
         }),
         json!({
             "name": "swipe",
@@ -341,6 +390,22 @@ pub fn tool_definitions() -> Vec<Value> {
                     "duration_ms": { "type": "integer", "minimum": 50, "maximum": 5000, "description": "Swipe duration in milliseconds (default 300)." }
                 },
                 "required": ["id", "x1", "y1", "x2", "y2"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        json!({
+            "name": "long_press",
+            "description": "Long-press at exact device pixel coordinates (x, y) for duration_ms.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "id": { "type": "string", "description": "Running device ID." },
+                    "x": { "type": "integer", "minimum": 0, "description": "Horizontal pixel coordinate." },
+                    "y": { "type": "integer", "minimum": 0, "description": "Vertical pixel coordinate." },
+                    "duration_ms": { "type": "integer", "minimum": 200, "maximum": 10000, "description": "Press duration in milliseconds (default 800)." }
+                },
+                "required": ["id", "x", "y"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
@@ -390,13 +455,14 @@ pub fn tool_definitions() -> Vec<Value> {
         // ── ADB & Apps ──
         json!({
             "name": "adb_shell",
-            "description": "Execute an adb shell command on a running Android device. Required parameter name is `cmd` (alias `command` is also accepted).",
+            "description": "Execute an adb shell command on a running Android device. Supports timeout_ms, retries once on timeout/transient connection errors, and reports device status + boot_completed + command on failure. Required parameter name is `cmd` (alias `command`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Running device ID." },
                     "cmd": { "type": "string", "description": "Shell command to execute inside Android (preferred parameter name: `cmd`)." },
-                    "command": { "type": "string", "description": "Alias for `cmd`." }
+                    "command": { "type": "string", "description": "Alias for `cmd`." },
+                    "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 600000, "description": "Per-attempt timeout in milliseconds (default 60000). Alias: timeoutMs." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -405,13 +471,14 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "install_apk",
-            "description": "Install a local .apk file onto a running Android device. Required parameter name is `apk_path` (alias `path` is also accepted).",
+            "description": "Install a local .apk or split archive (.apkm/.xapk) onto a running Android device. Passes `-r` by default so existing app data/login is kept when signatures match, and returns package/version_name/version_code when detectable. Required parameter name is `apk_path` (alias `path`).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Running device ID." },
-                    "apk_path": { "type": "string", "description": "Absolute host file path to the .apk file (preferred parameter name: `apk_path`)." },
-                    "path": { "type": "string", "description": "Alias for `apk_path`." }
+                    "apk_path": { "type": "string", "description": "Absolute host file path to the .apk, .apkm, or .xapk file (preferred parameter name: `apk_path`)." },
+                    "path": { "type": "string", "description": "Alias for `apk_path`." },
+                    "replace": { "type": "boolean", "description": "Keep existing app data and replace an installed package with `adb install -r` (default true). Set false to fail if the package is already installed." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -434,7 +501,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_logcat",
-            "description": "Read recent Android logcat entries from a running device with optional line count, substring/alternation filter, and buffer clearing.",
+            "description": "Read recent Android logcat entries from a running device with optional line count, substring/alternation filter, and buffer clearing. Always returns structured JSON {count, lines, cleared, filter, lines_requested} (an empty match is count=0, lines=[]).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -779,6 +846,327 @@ fn dump_ui_tree(sdk: &std::path::Path, serial: &str) -> Result<String, String> {
     ))
 }
 
+fn parse_wx_size(raw: &str) -> Option<(u32, u32)> {
+    let raw = raw.trim();
+    let (w, h) = raw
+        .split_once('x')
+        .or_else(|| raw.split_once('X'))?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+fn device_display_size(sdk: &std::path::Path, serial: &str) -> Option<(u32, u32)> {
+    let out = adb_bridge::shell_timeout(sdk, serial, "wm size", Duration::from_secs(5)).ok()?;
+    let mut physical = None;
+    let mut override_size = None;
+    for line in out.lines() {
+        let line = line.trim();
+        if let Some(rest) = line.strip_prefix("Physical size:") {
+            physical = parse_wx_size(rest);
+        } else if let Some(rest) = line.strip_prefix("Override size:") {
+            override_size = parse_wx_size(rest);
+        }
+    }
+    override_size.or(physical)
+}
+
+pub fn png_dimensions(png: &[u8]) -> Option<(u32, u32)> {
+    if png.len() < 24 || !png.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    Some((
+        u32::from_be_bytes(png[16..20].try_into().ok()?),
+        u32::from_be_bytes(png[20..24].try_into().ok()?),
+    ))
+}
+
+pub fn parse_bounds(raw: &str) -> Option<(i32, i32, i32, i32)> {
+    let rest = raw.trim().strip_prefix('[')?;
+    let (a, b) = rest.split_once("][")?;
+    let b = b.strip_suffix(']')?;
+    let (x1, y1) = a.split_once(',')?;
+    let (x2, y2) = b.split_once(',')?;
+    Some((
+        x1.parse().ok()?,
+        y1.parse().ok()?,
+        x2.parse().ok()?,
+        y2.parse().ok()?,
+    ))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UiNode {
+    pub text: String,
+    pub content_desc: String,
+    pub resource_id: String,
+    pub class_name: String,
+    pub package: String,
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+    pub clickable: bool,
+    pub long_clickable: bool,
+    pub checkable: bool,
+    pub checked: bool,
+    pub enabled: bool,
+    pub focusable: bool,
+    pub focused: bool,
+    pub scrollable: bool,
+    pub selected: bool,
+}
+
+impl UiNode {
+    pub fn center(&self) -> (i32, i32) {
+        ((self.left + self.right) / 2, (self.top + self.bottom) / 2)
+    }
+
+    pub fn area(&self) -> i64 {
+        (self.right - self.left).max(0) as i64 * (self.bottom - self.top).max(0) as i64
+    }
+
+    pub fn to_json(&self) -> Value {
+        let (cx, cy) = self.center();
+        json!({
+            "text": self.text,
+            "content_desc": self.content_desc,
+            "resource_id": self.resource_id,
+            "class": self.class_name,
+            "package": self.package,
+            "bounds": {
+                "left": self.left,
+                "top": self.top,
+                "right": self.right,
+                "bottom": self.bottom,
+            },
+            "center": [cx, cy],
+            "clickable": self.clickable,
+            "long_clickable": self.long_clickable,
+            "checkable": self.checkable,
+            "checked": self.checked,
+            "enabled": self.enabled,
+            "focusable": self.focusable,
+            "focused": self.focused,
+            "scrollable": self.scrollable,
+            "selected": self.selected,
+        })
+    }
+}
+
+pub fn parse_ui_nodes(xml: &str) -> Vec<UiNode> {
+    let mut reader = Reader::from_str(xml);
+    reader.config_mut().trim_text(true);
+    let mut nodes = Vec::new();
+    loop {
+        match reader.read_event() {
+            Ok(Event::Start(e)) | Ok(Event::Empty(e)) => {
+                if e.name().as_ref() != &b"node"[..] {
+                    continue;
+                }
+                let mut attrs = HashMap::new();
+                for attr in e.attributes().flatten() {
+                    let key = String::from_utf8_lossy(attr.key.as_ref()).into_owned();
+                    let val = attr
+                        .unescape_value()
+                        .map(|v| v.into_owned())
+                        .unwrap_or_default();
+                    attrs.insert(key, val);
+                }
+                let get = |key: &str| attrs.get(key).map(String::as_str).unwrap_or("");
+                let Some((left, top, right, bottom)) = parse_bounds(get("bounds")) else {
+                    continue;
+                };
+                nodes.push(UiNode {
+                    text: get("text").to_string(),
+                    content_desc: get("content-desc").to_string(),
+                    resource_id: get("resource-id").to_string(),
+                    class_name: get("class").to_string(),
+                    package: get("package").to_string(),
+                    left,
+                    top,
+                    right,
+                    bottom,
+                    clickable: get("clickable") == "true",
+                    long_clickable: get("long-clickable") == "true",
+                    checkable: get("checkable") == "true",
+                    checked: get("checked") == "true",
+                    enabled: get("enabled") == "true",
+                    focusable: get("focusable") == "true",
+                    focused: get("focused") == "true",
+                    scrollable: get("scrollable") == "true",
+                    selected: get("selected") == "true",
+                });
+            }
+            Ok(Event::Eof) | Err(_) => break,
+            _ => {}
+        }
+    }
+    nodes
+}
+
+pub fn filter_ui_nodes(nodes: Vec<UiNode>, filter: &str, clickable_only: bool) -> Vec<UiNode> {
+    let terms: Vec<String> = filter
+        .split('|')
+        .map(|s| s.trim().to_lowercase())
+        .filter(|s| !s.is_empty())
+        .collect();
+    nodes
+        .into_iter()
+        .filter(|n| !clickable_only || n.clickable)
+        .filter(|n| {
+            if terms.is_empty() {
+                return true;
+            }
+            let hay = format!(
+                "{} {} {} {}",
+                n.text, n.content_desc, n.resource_id, n.class_name
+            )
+            .to_lowercase();
+            terms.iter().any(|t| hay.contains(t.as_str()))
+        })
+        .collect()
+}
+
+fn ui_node_text_matches(node: &UiNode, needle_lower: &str, exact: bool) -> bool {
+    [&node.text, &node.content_desc].iter().any(|value| {
+        let v = value.to_lowercase();
+        if exact {
+            v == needle_lower
+        } else {
+            v.contains(needle_lower)
+        }
+    })
+}
+
+fn visible_texts(nodes: &[UiNode]) -> String {
+    let mut seen = HashSet::new();
+    let mut texts = Vec::new();
+    for n in nodes {
+        for value in [&n.text, &n.content_desc] {
+            let v = value.trim();
+            if !v.is_empty() && seen.insert(v.to_string()) {
+                texts.push(v.to_string());
+                if texts.len() >= 20 {
+                    return format!("Visible text: {}", texts.join(" | "));
+                }
+            }
+        }
+    }
+    if texts.is_empty() {
+        "No visible text found.".to_string()
+    } else {
+        format!("Visible text: {}", texts.join(" | "))
+    }
+}
+
+fn find_node_by_text(nodes: &[UiNode], needle: &str) -> Result<UiNode, String> {
+    let needle_lower = needle.to_lowercase();
+    let exact: Vec<&UiNode> = nodes
+        .iter()
+        .filter(|n| ui_node_text_matches(n, &needle_lower, true))
+        .collect();
+    let candidates: Vec<&UiNode> = if exact.is_empty() {
+        nodes
+            .iter()
+            .filter(|n| ui_node_text_matches(n, &needle_lower, false))
+            .collect()
+    } else {
+        exact
+    };
+    candidates
+        .into_iter()
+        .min_by_key(|n| n.area())
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Text not found in current UI: '{needle}'. {}",
+                visible_texts(nodes)
+            )
+        })
+}
+
+fn find_node_by_resource_id(nodes: &[UiNode], rid: &str) -> Result<UiNode, String> {
+    let suffix = format!(":id/{rid}");
+    nodes
+        .iter()
+        .filter(|n| {
+            n.resource_id == rid || (!rid.contains(':') && n.resource_id.ends_with(&suffix))
+        })
+        .min_by_key(|n| (!n.clickable, n.area()))
+        .cloned()
+        .ok_or_else(|| {
+            format!(
+                "Resource id not found in current UI: '{rid}'. {}",
+                visible_texts(nodes)
+            )
+        })
+}
+
+pub fn parse_package_paths(raw: &str) -> HashMap<String, String> {
+    let mut map = HashMap::new();
+    for line in raw.lines() {
+        let Some(rest) = line.trim().strip_prefix("package:") else {
+            continue;
+        };
+        if let Some((path, pkg)) = rest.rsplit_once('=') {
+            let pkg = pkg.trim();
+            if !pkg.is_empty() {
+                map.insert(pkg.to_string(), path.trim().to_string());
+            }
+        }
+    }
+    map
+}
+
+pub fn detect_installed_package(
+    before: Option<&HashMap<String, String>>,
+    after: Option<&HashMap<String, String>>,
+) -> Option<String> {
+    let (before, after) = (before?, after?);
+    let mut changed: Vec<&String> = after
+        .iter()
+        .filter(|(pkg, path)| before.get(*pkg) != Some(*path))
+        .map(|(pkg, _)| pkg)
+        .collect();
+    if changed.len() == 1 {
+        Some(changed.remove(0).clone())
+    } else {
+        None
+    }
+}
+
+fn package_version_info(
+    sdk_path: &std::path::Path,
+    serial: &str,
+    pkg: &str,
+) -> Option<(Option<String>, Option<String>)> {
+    if !pkg
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'.' || b == b'_')
+    {
+        return None;
+    }
+    let raw = adb_bridge::shell_timeout(
+        sdk_path,
+        serial,
+        &format!("dumpsys package {pkg}"),
+        Duration::from_secs(10),
+    )
+    .ok()?;
+    let mut version_name = None;
+    let mut version_code = None;
+    for line in raw.lines() {
+        let line = line.trim();
+        if let (true, Some(v)) = (version_name.is_none(), line.strip_prefix("versionName=")) {
+            version_name = Some(v.trim().to_string());
+            continue;
+        }
+        if let (true, Some(v)) = (version_code.is_none(), line.strip_prefix("versionCode=")) {
+            version_code = Some(v.split_whitespace().next().unwrap_or("").to_string());
+        }
+    }
+    Some((version_name, version_code))
+}
+
 fn execute_tool(state: &AppState, name: &str, args: &Value) -> Value {
     match execute_tool_inner(state, name, args) {
         Ok(v) => v,
@@ -1064,6 +1452,81 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             if !png.starts_with(b"\x89PNG") {
                 return Err("Screenshot frame unavailable".into());
             }
+            let (image_w, image_h) = png_dimensions(&png).unwrap_or((0, 0));
+            let (device_w, device_h) = device_display_size(&sdk_path, &serial)
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .unwrap_or((image_w, image_h));
+            let scale_x = if image_w > 0 {
+                device_w as f64 / image_w as f64
+            } else {
+                1.0
+            };
+            let scale_y = if image_h > 0 {
+                device_h as f64 / image_h as f64
+            } else {
+                1.0
+            };
+
+            let save_path = args
+                .get("save_path")
+                .and_then(Value::as_str)
+                .or_else(|| args.get("savePath").and_then(Value::as_str))
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let mut saved_path: Option<String> = None;
+            if let Some(raw_path) = save_path {
+                let mut path = PathBuf::from(raw_path);
+                let as_dir = path.is_dir()
+                    || raw_path.ends_with('/')
+                    || raw_path.ends_with('\\');
+                if as_dir {
+                    let safe_id: String = id
+                        .chars()
+                        .map(|c| {
+                            if c.is_ascii_alphanumeric() || c == '-' || c == '_' {
+                                c
+                            } else {
+                                '_'
+                            }
+                        })
+                        .collect();
+                    path.push(format!(
+                        "soalth_{safe_id}_{}.png",
+                        chrono::Local::now().format("%Y%m%d_%H%M%S")
+                    ));
+                }
+                if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+                    fs::create_dir_all(parent).map_err(|e| {
+                        format!("Failed to create screenshot directory {}: {e}", parent.display())
+                    })?;
+                }
+                fs::write(&path, &png)
+                    .map_err(|e| format!("Failed to save screenshot to {}: {e}", path.display()))?;
+                let abs = fs::canonicalize(&path).unwrap_or(path);
+                saved_path = Some(abs.to_string_lossy().into_owned());
+            }
+
+            let mut meta = serde_json::Map::new();
+            meta.insert("id".into(), json!(id));
+            meta.insert("image_width".into(), json!(image_w));
+            meta.insert("image_height".into(), json!(image_h));
+            meta.insert("device_width".into(), json!(device_w));
+            meta.insert("device_height".into(), json!(device_h));
+            meta.insert("scale_x".into(), json!(scale_x));
+            meta.insert("scale_y".into(), json!(scale_y));
+            meta.insert("bytes".into(), json!(png.len()));
+            if let Some(ref path) = saved_path {
+                meta.insert("file_path".into(), json!(path));
+            }
+            let metadata = Value::Object(meta);
+            let saved_note = saved_path
+                .as_ref()
+                .map(|p| format!(" Saved to {p}."))
+                .unwrap_or_default();
+            let summary = format!(
+                "Captured PNG screenshot from {id}: image={image_w}x{image_h}, device={device_w}x{device_h}, scale=({scale_x:.4},{scale_y:.4}), {} bytes.{saved_note} Tap coordinates = image coordinate * scale.",
+                png.len()
+            );
             let b64 = base64::engine::general_purpose::STANDARD.encode(&png);
             Ok(json!({
                 "content": [
@@ -1074,9 +1537,10 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                     },
                     {
                         "type": "text",
-                        "text": format!("Captured PNG screenshot from {id} ({} bytes)", png.len())
+                        "text": summary
                     }
                 ],
+                "structuredContent": metadata,
                 "isError": false
             }))
         }
@@ -1085,7 +1549,30 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
             let xml = dump_ui_tree(&sdk_path, &serial)?;
-            Ok(tool_text(xml))
+            let clickable_only = args
+                .get("clickable_only")
+                .and_then(Value::as_bool)
+                .or_else(|| args.get("clickableOnly").and_then(Value::as_bool))
+                .unwrap_or(false);
+            let filter = args
+                .get("filter")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim();
+            let compact = args
+                .get("compact")
+                .and_then(Value::as_bool)
+                .unwrap_or(false)
+                || clickable_only
+                || !filter.is_empty();
+            if !compact {
+                return Ok(tool_text(xml));
+            }
+            let nodes = filter_ui_nodes(parse_ui_nodes(&xml), filter, clickable_only);
+            Ok(tool_json(&json!({
+                "count": nodes.len(),
+                "nodes": nodes.iter().map(UiNode::to_json).collect::<Vec<_>>(),
+            })))
         }
         "tap" => {
             let id = require_str(args, "id")?;
@@ -1095,6 +1582,88 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             let sdk_path = sdk_path_of(state)?;
             command(&sdk_path, port, &["shell", &format!("input tap {x} {y}")])?;
             Ok(tool_text(format!("Tapped ({x}, {y}) on {id}")))
+        }
+        "tap_text" => {
+            let id = require_str(args, "id")?;
+            let text = require_str(args, "text")?;
+            let (port, serial) = running_device(state, id)?;
+            let sdk_path = sdk_path_of(state)?;
+            let xml = dump_ui_tree(&sdk_path, &serial)?;
+            let node = find_node_by_text(&parse_ui_nodes(&xml), text)?;
+            let (x, y) = node.center();
+            command(&sdk_path, port, &["shell", &format!("input tap {x} {y}")])?;
+            Ok(tool_json(&json!({
+                "tapped": true,
+                "id": id,
+                "query": text,
+                "x": x,
+                "y": y,
+                "node": node.to_json(),
+            })))
+        }
+        "tap_resource_id" => {
+            let id = require_str(args, "id")?;
+            let rid = args
+                .get("resource_id")
+                .and_then(Value::as_str)
+                .or_else(|| args.get("resourceId").and_then(Value::as_str))
+                .filter(|s| !s.trim().is_empty())
+                .ok_or("Missing required string argument: resource_id (alias: resourceId)")?;
+            let (port, serial) = running_device(state, id)?;
+            let sdk_path = sdk_path_of(state)?;
+            let xml = dump_ui_tree(&sdk_path, &serial)?;
+            let node = find_node_by_resource_id(&parse_ui_nodes(&xml), rid.trim())?;
+            let (x, y) = node.center();
+            command(&sdk_path, port, &["shell", &format!("input tap {x} {y}")])?;
+            Ok(tool_json(&json!({
+                "tapped": true,
+                "id": id,
+                "resource_id": rid.trim(),
+                "x": x,
+                "y": y,
+                "node": node.to_json(),
+            })))
+        }
+        "wait_for_text" => {
+            let id = require_str(args, "id")?;
+            let text = require_str(args, "text")?;
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .or_else(|| args.get("timeoutMs").and_then(Value::as_u64))
+                .unwrap_or(10000)
+                .clamp(100, 60000);
+            let (_port, serial) = running_device(state, id)?;
+            let sdk_path = sdk_path_of(state)?;
+            let deadline = Instant::now() + Duration::from_millis(timeout_ms);
+            let mut last_detail = String::from("No UI hierarchy captured yet.");
+            loop {
+                match dump_ui_tree(&sdk_path, &serial) {
+                    Ok(xml) => {
+                        let nodes = parse_ui_nodes(&xml);
+                        if let Ok(node) = find_node_by_text(&nodes, text) {
+                            let (x, y) = node.center();
+                            return Ok(tool_json(&json!({
+                                "found": true,
+                                "id": id,
+                                "text": text,
+                                "x": x,
+                                "y": y,
+                                "node": node.to_json(),
+                            })));
+                        }
+                        last_detail = visible_texts(&nodes);
+                    }
+                    Err(e) => last_detail = format!("UI dump error: {e}"),
+                }
+                if Instant::now() >= deadline {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(300));
+            }
+            Err(format!(
+                "Timed out after {timeout_ms}ms waiting for text '{text}'. {last_detail}"
+            ))
         }
         "swipe" => {
             let id = require_str(args, "id")?;
@@ -1116,6 +1685,26 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             )?;
             Ok(tool_text(format!(
                 "Swiped ({x1},{y1}) -> ({x2},{y2}) over {dur}ms on {id}"
+            )))
+        }
+        "long_press" => {
+            let id = require_str(args, "id")?;
+            let x = require_u64(args, "x")?;
+            let y = require_u64(args, "y")?;
+            let dur = args
+                .get("duration_ms")
+                .and_then(Value::as_u64)
+                .unwrap_or(800)
+                .clamp(200, 10000);
+            let (port, _) = running_device(state, id)?;
+            let sdk_path = sdk_path_of(state)?;
+            command(
+                &sdk_path,
+                port,
+                &["shell", &format!("input swipe {x} {y} {x} {y} {dur}")],
+            )?;
+            Ok(tool_text(format!(
+                "Long-pressed ({x}, {y}) for {dur}ms on {id}"
             )))
         }
         "input_text" => {
@@ -1171,10 +1760,55 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                         .filter(|s| !s.trim().is_empty())
                 })
                 .ok_or("Missing required string argument: cmd (alias: command)")?;
+            let timeout_ms = args
+                .get("timeout_ms")
+                .and_then(Value::as_u64)
+                .or_else(|| args.get("timeoutMs").and_then(Value::as_u64))
+                .unwrap_or(60000)
+                .clamp(100, 600000);
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
-            let out = adb_bridge::shell(&sdk_path, &serial, cmd)?;
-            Ok(tool_text(out))
+            let timeout = Duration::from_millis(timeout_ms);
+            let mut attempt = 0u32;
+            let last_err = loop {
+                attempt += 1;
+                match adb_bridge::shell_timeout(&sdk_path, &serial, cmd, timeout) {
+                    Ok(out) => return Ok(tool_text(out)),
+                    Err(e) => {
+                        let lower = e.to_lowercase();
+                        let retryable = lower.contains("timeout")
+                            || lower.contains("offline")
+                            || lower.contains("closed");
+                        if attempt == 1 && retryable {
+                            continue;
+                        }
+                        break e;
+                    }
+                }
+            };
+            let status = state
+                .resolve_device_id(id)
+                .and_then(|rid| state.device_store.get(&rid))
+                .map(|d| d.status)
+                .unwrap_or_else(|| "unknown".into());
+            let boot = adb_bridge::shell_timeout(
+                &sdk_path,
+                &serial,
+                "getprop sys.boot_completed",
+                Duration::from_secs(2),
+            )
+            .map(|s| s.trim().to_string())
+            .ok()
+            .filter(|s| !s.is_empty())
+            .unwrap_or_else(|| "unknown".into());
+            let cmd_preview: String = if cmd.chars().count() > 180 {
+                format!("{}…", cmd.chars().take(180).collect::<String>())
+            } else {
+                cmd.to_string()
+            };
+            Err(format!(
+                "ADB shell failed after {attempt} attempt(s) (timeout={timeout_ms}ms, device='{id}' status={status}, boot_completed={boot}): {last_err}; command={cmd_preview}"
+            ))
         }
         "install_apk" => {
             let id = require_str(args, "id")?;
@@ -1188,10 +1822,42 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                         .filter(|s| !s.trim().is_empty())
                 })
                 .ok_or("Missing required string argument: apk_path (alias: path)")?;
+            let replace = args
+                .get("replace")
+                .and_then(Value::as_bool)
+                .unwrap_or(true);
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
-            let out = adb_bridge::install_apk(&sdk_path, &serial, apk_path)?;
-            Ok(tool_text(out))
+            let before = adb_bridge::shell_timeout(
+                &sdk_path,
+                &serial,
+                "pm list packages -3 -f",
+                Duration::from_secs(10),
+            )
+            .ok()
+            .map(|raw| parse_package_paths(&raw));
+            let out = adb_bridge::install_apk_opts(&sdk_path, &serial, apk_path, replace)?;
+            let after = adb_bridge::shell_timeout(
+                &sdk_path,
+                &serial,
+                "pm list packages -3 -f",
+                Duration::from_secs(10),
+            )
+            .ok()
+            .map(|raw| parse_package_paths(&raw));
+            let package = detect_installed_package(before.as_ref(), after.as_ref());
+            let (version_name, version_code) = package
+                .as_deref()
+                .and_then(|pkg| package_version_info(&sdk_path, &serial, pkg))
+                .unwrap_or((None, None));
+            Ok(tool_json(&json!({
+                "installed": true,
+                "package": package,
+                "version_name": version_name,
+                "version_code": version_code,
+                "replaced": replace,
+                "output": out.trim(),
+            })))
         }
         "list_packages" => {
             let id = require_str(args, "id")?;
@@ -1217,7 +1883,7 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
         }
         "get_logcat" => {
             let id = require_str(args, "id")?;
-            let lines = args
+            let requested = args
                 .get("lines")
                 .and_then(Value::as_u64)
                 .unwrap_or(150)
@@ -1228,32 +1894,39 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                 .or_else(|| args.get("grep").and_then(Value::as_str))
                 .unwrap_or("")
                 .trim()
-                .to_lowercase();
-            let terms: Vec<&str> = filter_raw
+                .to_string();
+            let terms: Vec<String> = filter_raw
                 .split('|')
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
+                .map(str::to_lowercase)
                 .collect();
             let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
             let (port, _) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
-            let count = lines.to_string();
-            let raw = command(&sdk_path, port, &["logcat", "-d", "-t", &count])?;
-            let text = if terms.is_empty() {
-                raw
-            } else {
-                raw.lines()
-                    .filter(|l| {
+            let count_arg = requested.to_string();
+            let raw = command(&sdk_path, port, &["logcat", "-d", "-t", &count_arg])?;
+            let matched: Vec<String> = raw
+                .lines()
+                .filter(|l| {
+                    terms.is_empty() || {
                         let lower = l.to_lowercase();
-                        terms.iter().any(|t| lower.contains(t))
-                    })
-                    .collect::<Vec<_>>()
-                    .join("\n")
-            };
+                        terms.iter().any(|t| lower.contains(t.as_str()))
+                    }
+                })
+                .map(str::to_string)
+                .collect();
+            let mut cleared = false;
             if clear {
-                let _ = command(&sdk_path, port, &["logcat", "-c"]);
+                cleared = command(&sdk_path, port, &["logcat", "-c"]).is_ok();
             }
-            Ok(tool_text(text))
+            Ok(tool_json(&json!({
+                "count": matched.len(),
+                "lines": matched,
+                "cleared": cleared,
+                "filter": filter_raw,
+                "lines_requested": requested,
+            })))
         }
         "list_system_images" => {
             let sdk_path = sdk_path_of(state)?;
@@ -1457,7 +2130,7 @@ fn render_prompt(name: &str, args: &Value) -> Result<Value, String> {
                     "content": {
                         "type": "text",
                         "text": format!(
-                            "Inspect Android device '{device_id}':\n1. Call `screenshot` with id='{device_id}' to view the live screen.\n2. Call `ui_tree` with id='{device_id}' to extract clickable nodes, text labels, and [x,y] bounds.\n3. Summarize the current screen state and interactive elements."
+                            "Inspect Android device '{device_id}':\n1. Call `screenshot` with id='{device_id}' to view the live screen.\n2. Call `ui_tree` with id='{device_id}', compact=true, clickable_only=true (or filter='...') to extract compact nodes with text, bounds, and center coordinates.\n3. Summarize the current screen state and interactive elements."
                         )
                     }
                 }]

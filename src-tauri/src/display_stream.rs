@@ -848,26 +848,6 @@ pub fn encode_grpc_key_event(w3c_key: &str) -> Vec<u8> {
     framed
 }
 
-/// Encode `android.emulation.control.KeyboardEvent` (`eventType = keypress (2)`, `text = utf8`)
-/// for fast ASCII typing via `EmulatorController.sendKey`.
-pub fn encode_grpc_text_event(text: &str) -> Vec<u8> {
-    let text_bytes = text.as_bytes();
-    let mut proto = Vec::with_capacity(text_bytes.len() + 8);
-    // field 2 (wire 0): KeyEventType eventType = 2 (keypress)
-    proto.push(2 << 3);
-    encode_varint(2, &mut proto);
-    // field 5 (wire 2): string text
-    proto.push((5 << 3) | 2);
-    encode_varint(text_bytes.len() as u64, &mut proto);
-    proto.extend_from_slice(text_bytes);
-
-    let mut framed = Vec::with_capacity(5 + proto.len());
-    framed.push(0u8);
-    framed.extend_from_slice(&(proto.len() as u32).to_be_bytes());
-    framed.extend_from_slice(&proto);
-    framed
-}
-
 /// Execute a unary RPC (`sendTouch` / `sendKey`) over the live multiplexed HTTP/2 gRPC channel.
 async fn send_grpc_unary(
     send_req: &h2::client::SendRequest<Bytes>,
@@ -1167,30 +1147,6 @@ async fn try_send_grpc_input(id: &str, emu_port: u16, cmd: &str) -> bool {
             false
         }
         None => false,
-    }
-}
-
-async fn try_send_grpc_text(id: &str, emu_port: u16, raw: &str) -> bool {
-    if !raw.bytes().all(|b| (0x20..=0x7e).contains(&b)) {
-        return false;
-    }
-    let Some(route) = get_grpc_input_route(id, emu_port) else {
-        return false;
-    };
-    match send_grpc_unary(
-        &route.send_req,
-        route.grpc_port,
-        route.token.as_deref(),
-        "sendKey",
-        encode_grpc_text_event(raw),
-    )
-    .await
-    {
-        Ok(()) => true,
-        Err(_) => {
-            remove_grpc_input_route(id, Some(emu_port));
-            false
-        }
     }
 }
 
@@ -2505,16 +2461,18 @@ fn send_fast_text_fallbacks(
     raw: &str,
 ) -> Res<&'static str> {
     let encoded = crate::mcp::format_adb_input_text(raw)?;
-    let monkey_lines = encode_monkey_text_lines(raw);
-    if !monkey_lines.is_empty() && try_send_monkey(id, emu_port, &monkey_lines, 0).is_ok() {
-        return Ok("monkey");
-    }
+    // Guest-side `input text` uses Android's own KeyCharacterMap, so symbols stay correct
+    // on non-US layouts (e.g. en-GB `@`/`#`/`£`); QEMU gRPC text injection uses a US keymap.
     if let Ok(mut s) = adb_connect_transport(emu_port, Duration::from_secs(5)) {
         if adb_send_cmd(&mut s, &format!("shell:input text {encoded}")).is_ok() {
             let mut sink = Vec::new();
             let _ = s.read_to_end(&mut sink);
             return Ok("adb");
         }
+    }
+    let monkey_lines = encode_monkey_text_lines(raw);
+    if !monkey_lines.is_empty() && try_send_monkey(id, emu_port, &monkey_lines, 0).is_ok() {
+        return Ok("monkey");
     }
     if let Some(sdk_path) = sdk {
         crate::emulator::command(
@@ -2537,9 +2495,8 @@ pub async fn send_fast_text_async(
     if send_fast_text_scrcpy(id, emu_port, raw) {
         return Ok("scrcpy");
     }
-    if try_send_grpc_text(id, emu_port, raw).await {
-        return Ok("grpc");
-    }
+    // QEMU gRPC `sendKey(text)` translates characters through the US keymap, producing wrong
+    // symbols on non-US Android keyboard layouts. Fall back to guest-side ADB `input text`.
     let sdk = state.sdk().ok();
     let id_owned = id.to_string();
     let raw_owned = raw.to_string();
@@ -2551,19 +2508,11 @@ pub async fn send_fast_text_async(
 }
 
 /// Type text (uppercase, `@`, all symbols, and even Unicode/Vietnamese via clipboard paste!)
-/// in <3 ms via `scrcpy` or native QEMU gRPC, falling back to `monkey` → direct ADB TCP → `adb`.
+/// in <3 ms via `scrcpy`, falling back to direct ADB `input text` → `monkey` → `adb`.
 pub fn send_fast_text(sdk: &Path, id: &str, emu_port: u16, raw: &str) -> Res<()> {
     validate_text_input(raw)?;
     if send_fast_text_scrcpy(id, emu_port, raw) {
         return Ok(());
-    }
-    if let Some(route) = get_grpc_input_route(id, emu_port) {
-        if route
-            .rt_handle
-            .block_on(try_send_grpc_text(id, emu_port, raw))
-        {
-            return Ok(());
-        }
     }
     let _ = send_fast_text_fallbacks(Some(sdk), id, emu_port, raw)?;
     Ok(())
