@@ -805,7 +805,7 @@ async fn mcp_streamable_http_full_lifecycle() {
     .await;
     assert_eq!(info["name"], "soalth");
     assert_eq!(info["transport"], "streamable-http");
-    assert_eq!(info["toolsCount"], 25);
+    assert_eq!(info["toolsCount"], 29);
     assert_eq!(info["resourcesCount"], 4);
     assert_eq!(info["promptsCount"], 2);
 
@@ -857,7 +857,7 @@ async fn mcp_streamable_http_full_lifecycle() {
     .await;
     assert_eq!(notif_resp.status(), 202);
 
-    // 5. tools/list returns all 25 tools with valid inputSchema (using x-api-token header too)
+    // 5. tools/list returns all 29 tools with valid inputSchema (using x-api-token header too)
     let tools_body: Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::post()
@@ -868,7 +868,7 @@ async fn mcp_streamable_http_full_lifecycle() {
     )
     .await;
     let tools = tools_body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 25);
+    assert_eq!(tools.len(), 29);
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
 
     // 6. tools/call -> list_devices & get_device

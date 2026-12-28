@@ -2634,7 +2634,7 @@ export function Library({
                     <div className="ws-mcp-title-row">
                       <h3>MCP &amp; API Server</h3>
                       <span className="ws-badge-accent">
-                        {info.mcpTools ?? 25} tools · {info.mcpResources ?? 4} resources
+                        {info.mcpTools ?? 29} tools · {info.mcpResources ?? 4} resources
                       </span>
                     </div>
                     <p>
