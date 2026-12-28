@@ -848,9 +848,7 @@ fn dump_ui_tree(sdk: &std::path::Path, serial: &str) -> Result<String, String> {
 
 fn parse_wx_size(raw: &str) -> Option<(u32, u32)> {
     let raw = raw.trim();
-    let (w, h) = raw
-        .split_once('x')
-        .or_else(|| raw.split_once('X'))?;
+    let (w, h) = raw.split_once('x').or_else(|| raw.split_once('X'))?;
     Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
 }
 
@@ -1476,9 +1474,7 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             let mut saved_path: Option<String> = None;
             if let Some(raw_path) = save_path {
                 let mut path = PathBuf::from(raw_path);
-                let as_dir = path.is_dir()
-                    || raw_path.ends_with('/')
-                    || raw_path.ends_with('\\');
+                let as_dir = path.is_dir() || raw_path.ends_with('/') || raw_path.ends_with('\\');
                 if as_dir {
                     let safe_id: String = id
                         .chars()
@@ -1497,7 +1493,10 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                 }
                 if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
                     fs::create_dir_all(parent).map_err(|e| {
-                        format!("Failed to create screenshot directory {}: {e}", parent.display())
+                        format!(
+                            "Failed to create screenshot directory {}: {e}",
+                            parent.display()
+                        )
                     })?;
                 }
                 fs::write(&path, &png)
@@ -1636,9 +1635,8 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
             let deadline = Instant::now() + Duration::from_millis(timeout_ms);
-            let mut last_detail = String::from("No UI hierarchy captured yet.");
-            loop {
-                match dump_ui_tree(&sdk_path, &serial) {
+            let last_detail = loop {
+                let detail = match dump_ui_tree(&sdk_path, &serial) {
                     Ok(xml) => {
                         let nodes = parse_ui_nodes(&xml);
                         if let Ok(node) = find_node_by_text(&nodes, text) {
@@ -1652,15 +1650,15 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                                 "node": node.to_json(),
                             })));
                         }
-                        last_detail = visible_texts(&nodes);
+                        visible_texts(&nodes)
                     }
-                    Err(e) => last_detail = format!("UI dump error: {e}"),
-                }
+                    Err(e) => format!("UI dump error: {e}"),
+                };
                 if Instant::now() >= deadline {
-                    break;
+                    break detail;
                 }
                 std::thread::sleep(Duration::from_millis(300));
-            }
+            };
             Err(format!(
                 "Timed out after {timeout_ms}ms waiting for text '{text}'. {last_detail}"
             ))
@@ -1822,10 +1820,7 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                         .filter(|s| !s.trim().is_empty())
                 })
                 .ok_or("Missing required string argument: apk_path (alias: path)")?;
-            let replace = args
-                .get("replace")
-                .and_then(Value::as_bool)
-                .unwrap_or(true);
+            let replace = args.get("replace").and_then(Value::as_bool).unwrap_or(true);
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
             let before = adb_bridge::shell_timeout(

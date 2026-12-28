@@ -124,15 +124,21 @@ pub fn install_apk_opts(
     let adb = sdk::get_adb_path(sdk_path);
     let lower = apk_path.to_ascii_lowercase();
     let output = if lower.ends_with(".xapk") || lower.ends_with(".apkm") {
-        let file = std::fs::File::open(apk_path)
-            .map_err(|e| format!("Cannot open {apk_path}: {e}"))?;
+        let file =
+            std::fs::File::open(apk_path).map_err(|e| format!("Cannot open {apk_path}: {e}"))?;
         let mut archive =
             zip::ZipArchive::new(file).map_err(|e| format!("Invalid .xapk/.apkm archive: {e}"))?;
         let tmp = tempfile::tempdir().map_err(|e| e.to_string())?;
         let mut apks = Vec::new();
         for i in 0..archive.len() {
             let mut entry = archive.by_index(i).map_err(|e| e.to_string())?;
-            if entry.is_dir() || !entry.name().to_ascii_lowercase().ends_with(".apk") {
+            if entry.is_dir()
+                || !entry
+                    .name()
+                    .map_err(|e| e.to_string())?
+                    .to_ascii_lowercase()
+                    .ends_with(".apk")
+            {
                 continue;
             }
             let target = tmp.path().join(format!("split_{}.apk", apks.len()));
@@ -143,11 +149,7 @@ pub fn install_apk_opts(
         if apks.is_empty() {
             return Err("Archive contains no .apk files".into());
         }
-        let mut args: Vec<String> = vec![
-            "-s".into(),
-            serial.into(),
-            "install-multiple".into(),
-        ];
+        let mut args: Vec<String> = vec!["-s".into(), serial.into(), "install-multiple".into()];
         if replace {
             args.push("-r".into());
         }

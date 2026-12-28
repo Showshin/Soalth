@@ -1070,7 +1070,10 @@ fn mcp_ui_tree_parser_screenshot_metadata_and_package_detection() {
         mcp::filter_ui_nodes(nodes, "sound toggle", false)[0].text,
         "Sound"
     );
-    assert_eq!(mcp::parse_bounds("[10,20][110,80]"), Some((10, 20, 110, 80)));
+    assert_eq!(
+        mcp::parse_bounds("[10,20][110,80]"),
+        Some((10, 20, 110, 80))
+    );
 
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     png.extend_from_slice(&[0u8; 8]);
@@ -1096,10 +1099,7 @@ fn mcp_ui_tree_parser_screenshot_metadata_and_package_detection() {
         mcp::detect_installed_package(Some(&before), Some(&after_new)).as_deref(),
         Some("com.three")
     );
-    assert_eq!(
-        mcp::detect_installed_package(Some(&before), None),
-        None
-    );
+    assert_eq!(mcp::detect_installed_package(Some(&before), None), None);
 }
 
 #[test]
