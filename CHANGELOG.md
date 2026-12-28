@@ -2,6 +2,11 @@
 
 All notable changes to **Soalth** are documented in this file.
 
+## [1.2.3] — 2026-12-28
+
+### Highlights
+- **Resilient Windows MSI Upgrades**: Pinned the WiX `UpgradeCode` and added a custom WiX template with `IgnoreRemoveFailure="yes"` so future MSI installers can still install over a broken or orphaned previous registration (for example, leftover Windows Installer keys after a forced third-party uninstall) instead of failing with Error 1714 / 1612.
+
 ## [1.2.2] — 2026-12-28
 
 ### Highlights

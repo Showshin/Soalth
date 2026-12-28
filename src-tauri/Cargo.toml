@@ -1,6 +1,6 @@
 [package]
 name = "soalth"
-version = "1.2.2"
+version = "1.2.3"
 description = "Soalth — Android Emulator Manager"
 authors = ["Soalth"]
 edition = "2021"

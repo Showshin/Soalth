@@ -1,6 +1,6 @@
 {
   "productName": "Soalth",
-  "version": "1.2.2",
+  "version": "1.2.3",
   "identifier": "com.soalth.manager",
   "build": {
     "beforeDevCommand": "npm run dev",
@@ -51,7 +51,9 @@
     },
     "windows": {
       "wix": {
-        "language": "en-US"
+        "language": "en-US",
+        "upgradeCode": "4b58d0ee-8a27-5b02-9263-b1dad6fd7f17",
+        "template": "wix/main.wxs"
       }
     }
   }
