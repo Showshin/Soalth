@@ -28,6 +28,8 @@ pub struct AppState {
     pub proxy_store: Arc<ProxyStore>,
     pub rec_store: Arc<RecordingStore>,
     pub app_handle: Mutex<Option<tauri::AppHandle>>,
+    /// Per-boot identity provisioning state keyed by `<device_id>:<port>` (`running` / `done: ...` / `error: ...`).
+    pub identity_state: Arc<Mutex<std::collections::HashMap<String, String>>>,
 }
 
 // ── Request / Response types ─────────────────────────────────────────────────
@@ -299,9 +301,9 @@ async fn apply_identity(
         Err(e) => return err(&e),
     };
     let profiles = fingerprint::list_profiles(&paths::profiles_dir());
-    let profile = match profiles.into_iter().find(|p| p.name == body.profile_name) {
-        Some(p) => p,
-        None => return not_found("Profile not found"),
+    let profile = match fingerprint::resolve_profile(&profiles, &body.profile_name) {
+        Ok(p) => p,
+        Err(e) => return not_found(&e),
     };
     match fingerprint::apply_to_device(&sdk_path, &serial, &profile) {
         Ok(summary) => ok_json(serde_json::json!({ "summary": summary })),

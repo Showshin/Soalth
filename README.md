@@ -118,7 +118,8 @@ Interact with running Android devices at **60 FPS** through a WebGL2-accelerated
 
 ### Built-in MCP Server (AI Agent Ready)
 - **Native Rust Model Context Protocol (`2025-03-26` / `2024-11-05`)**: Dual transport — **Streamable HTTP** (`http://127.0.0.1:<port>/mcp` with Bearer token auth) and **native stdio bridge** (`soalth.exe --mcp-stdio`) with zero Node.js or Python dependencies.
-- **23 Structured Tools, 4 Resources & 2 Prompts**: Let Cursor, Claude Code, VS Code, Claude Desktop, or Antigravity list/create/start/stop AVDs, capture native PNG screenshots, dump `uiautomator` UI trees, tap/swipe/type, open Deep Links, inspect Logcat, install APKs, and configure GPS/Proxy/Identity.
+- **25 Structured Tools, 4 Resources & 2 Prompts**: Let Cursor, Claude Code, VS Code, Claude Desktop, or Antigravity list/create/start/stop AVDs, list and install SDK system images, capture native PNG screenshots, dump file-based `uiautomator` UI trees, tap/swipe/type, open Deep Links, inspect Logcat (line limit, alternation filter, clear), install APKs, wait for device readiness, and configure GPS/Proxy/Identity.
+- **First-Class Device Identity in `create_device`**: Supply IMEI/IMEI2, MEID, phone number, ICCID, IMSI, SIM operator/MCC/MNC/ISO country, Android ID, Wi-Fi/Bluetooth MAC, serial, model/brand/manufacturer/device, build fingerprint, timezone, locale, and initial GPS coordinates. Profile names (display or brand-prefixed) are resolved automatically, defaults stay coherent per profile/locale, and per-AVD values are seeded once and persisted (surfaced by `get_device`). On first boot Soalth patches partition `build.prop` files for non-Play-Store images, applies runtime settings/SIM DB/MAC/GPS, and reports `uiautomator` diagnostics clearly when a hierarchy dump fails.
 - **1-Click Client Config**: Copy ready-to-paste MCP configs directly from **Workspace**.
 
 ### Speed & Native Rust Core
@@ -136,7 +137,7 @@ Interact with running Android devices at **60 FPS** through a WebGL2-accelerated
 
 ### Full Device Toolkit
 - **60 FPS GPU Display Studio & Pixel-Accurate `<1 ms` Input**: Native Rust HTTP/2 gRPC (`EmulatorController`) streaming hub feeding a zero-copy WebGL2 `<canvas>` shared across the Display tab, DPI-safe Detached Popup, and Grid. Uses exact `object-fit: contain` coordinate mapping with letterbox rejection, multiplexed HTTP/2 gRPC `sendTouch` / `sendKey` (`<1 ms`) over a zero-SQLite keep-alive loopback FIFO input queue (with `scrcpy-server v5.2` / `monkey` / `adb` fallbacks), honest round-trip input latency telemetry (`Touch X ms`), WebCodecs H.264 / RAW fallbacks, full host keyboard/Unicode input, vertical hardware button rail, and inline Text / Deep Link injection.
-- **66 Preloaded Fingerprint Profiles**: Search, create, and delete hardware profiles plus live ADB spoofing for IMEI / IMEI2, phone number, SIM country/operator, Android ID, Wi-Fi MAC, timezone, and locale.
+- **66 Preloaded Fingerprint Profiles**: Search, create, and delete hardware profiles plus live ADB spoofing for IMEI / IMEI2, MEID, phone number, ICCID, IMSI, SIM country/operator/MCC/MNC, Android ID, Wi-Fi / Bluetooth MAC, serial, timezone, locale, and initial GPS. Profiles created through MCP apply their fingerprint and identity automatically (coherent timezone/locale/phone defaults, non-empty device/Bluetooth names and `ro.carrier`).
 - **Command Deck & Lifecycle**: Quick Boot, Cold Boot, Snapshots, Clone, `.tar.gz` Export/Import, File Explorer, Mock GPS, ADB Root / Magisk Root / Hide Root, CA cert & Proxy setup, Screen Captures, Logcat, and a local REST API ([`openapi.json`](openapi.json)).
 
 ---

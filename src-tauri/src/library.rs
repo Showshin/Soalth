@@ -508,6 +508,7 @@ pub fn import(
                     root_enabled: false,
                     adb_enabled: true,
                     writable_system: false,
+                    identity: Default::default(),
                     created_at: String::new(),
                 },
                 serde_json::json!({}),

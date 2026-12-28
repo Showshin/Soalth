@@ -18,6 +18,8 @@ pub struct Device {
     pub adb_enabled: bool,
     #[serde(default)]
     pub writable_system: bool,
+    #[serde(default)]
+    pub identity: crate::fingerprint::DeviceIdentity,
     pub created_at: String,
 }
 

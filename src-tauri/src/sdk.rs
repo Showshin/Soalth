@@ -572,3 +572,33 @@ pub fn install_system_image(
     }
     Ok(())
 }
+
+/// Headless sdkmanager fallback for MCP `install_system_image` when no Tauri window is attached.
+pub fn install_system_image_cli(sdk_path: &std::path::Path, package: &str) -> Result<(), String> {
+    let sdkmanager = get_sdkmanager_path(sdk_path);
+    let mut cmd = sdk_command(&sdkmanager);
+    crate::emulator::apply_sdk_env(&mut cmd, sdk_path);
+    let mut child = cmd
+        .args(["--install", package])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("sdkmanager install spawn error: {e}"))?;
+    if let Some(mut stdin) = child.stdin.take() {
+        use std::io::Write;
+        let _ = stdin.write_all(b"y\ny\ny\ny\ny\ny\ny\ny\ny\ny\n");
+    }
+    let output = child.wait_with_output().map_err(|e| e.to_string())?;
+    invalidate_image_cache();
+    if output.status.success() {
+        Ok(())
+    } else {
+        let err = String::from_utf8_lossy(&output.stderr).trim().to_string();
+        if err.to_lowercase().contains("already installed") {
+            Ok(())
+        } else {
+            Err(format!("sdkmanager failed: {err}"))
+        }
+    }
+}

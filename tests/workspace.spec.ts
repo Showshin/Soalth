@@ -433,7 +433,7 @@ test("Workspace MCP & API Server: endpoint, tool count, and 7 popular AI client 
 }) => {
   await page.getByText("Workspace", { exact: true }).click();
   await expect(page.getByText("MCP & API Server")).toBeVisible();
-  await expect(page.getByText("23 tools · 4 resources")).toBeVisible();
+  await expect(page.getByText("25 tools · 4 resources")).toBeVisible();
 
   const codeBox = page.locator(".ws-mcp-code");
   const targetBox = page.locator(".ws-mcp-target");
@@ -829,7 +829,7 @@ test("Workspace 1-click Install Android SDK banner and direct tool installers", 
             emulator: w.sdkInstalled,
             free: 45_000_000_000,
             library: "C:\\Users\\Admin\\AppData\\Local\\soalth\\devices",
-            mcpTools: 23,
+            mcpTools: 25,
             mcpResources: 4,
           };
         if (cmd === "studio" && args.op === "install_sdk") {

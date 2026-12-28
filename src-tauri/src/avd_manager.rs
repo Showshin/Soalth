@@ -209,6 +209,24 @@ fn resolve_installed_api_id(
     candidates.into_iter().next().unwrap_or(exact)
 }
 
+/// True when a matching system image is installed locally (fast pure-Rust filesystem check).
+pub fn system_image_available(
+    sdk_path: &Path,
+    api_level: u8,
+    api_id: Option<&str>,
+    tag: &str,
+    abi: &str,
+) -> bool {
+    let resolved = resolve_installed_api_id(sdk_path, api_level, api_id, tag, abi);
+    sdk_path
+        .join("system-images")
+        .join(format!("android-{resolved}"))
+        .join(tag)
+        .join(abi)
+        .join("source.properties")
+        .is_file()
+}
+
 /// Fast pure-Rust AVD creation (<20ms, zero JVM startup) when the system image is already
 /// installed locally. Produces a complete Android Emulator `config.ini` and `~/.android/avd/*.ini`.
 #[allow(clippy::too_many_arguments)]
@@ -228,6 +246,8 @@ fn create_avd_native(
     gpu_mode: &str,
     gpu_enabled: &str,
     hardware_keyboard: bool,
+    hw_device_name: Option<&str>,
+    hw_device_manufacturer: Option<&str>,
 ) -> Result<(), String> {
     let sys_img_rel = format!("system-images/android-{api_id}/{tag}/{abi}/");
     let sys_img_dir = sdk_path
@@ -265,6 +285,8 @@ fn create_avd_native(
     };
     let kb = if hardware_keyboard { "yes" } else { "no" };
     let vm_heap = if ram_mb >= 4096 { 512 } else { 384 };
+    let hw_device_name = hw_device_name.unwrap_or("pixel_6_pro");
+    let hw_device_manufacturer = hw_device_manufacturer.unwrap_or("Google");
 
     fs::create_dir_all(avd_path).map_err(crate::device::error)?;
 
@@ -297,8 +319,8 @@ fn create_avd_native(
          hw.cpu.arch={cpu_arch}\n\
          hw.cpu.ncore={cpu_cores}\n\
          hw.dPad=no\n\
-         hw.device.manufacturer=Google\n\
-         hw.device.name=pixel_6_pro\n\
+         hw.device.manufacturer={hw_device_manufacturer}\n\
+         hw.device.name={hw_device_name}\n\
          hw.gps=yes\n\
          hw.gpu.enabled={gpu_enabled}\n\
          hw.gpu.mode={gpu_mode}\n\
@@ -358,6 +380,8 @@ pub fn create_avd(
     profile_dpi: Option<u16>,
     hardware_keyboard: bool,
     hw_opts: &HardwareOptions,
+    hw_device_name: Option<&str>,
+    hw_device_manufacturer: Option<&str>,
     devices_dir: &Path,
 ) -> Result<Device, String> {
     let avd_name = format!("soalth_{}", device_id);
@@ -408,6 +432,8 @@ pub fn create_avd(
         gpu_mode,
         gpu_enabled,
         hardware_keyboard,
+        hw_device_name,
+        hw_device_manufacturer,
     )
     .is_ok()
     {
@@ -415,7 +441,7 @@ pub fn create_avd(
             id: device_id.to_string(),
             display_name: display_name.to_string(),
             avd_name,
-            profile: Some("pixel_6_pro".to_string()),
+            profile: Some(hw_device_name.unwrap_or("pixel_6_pro").to_string()),
             fingerprint_profile,
             api_level,
             status: "stopped".to_string(),
@@ -423,6 +449,7 @@ pub fn create_avd(
             root_enabled: false,
             adb_enabled: true,
             writable_system: false,
+            identity: Default::default(),
             created_at: chrono::Utc::now().to_rfc3339(),
         });
     }
@@ -504,7 +531,7 @@ pub fn create_avd(
         id: device_id.to_string(),
         display_name: display_name.to_string(),
         avd_name,
-        profile: Some(device_def),
+        profile: Some(hw_device_name.unwrap_or(&device_def).to_string()),
         fingerprint_profile,
         api_level,
         status: "stopped".to_string(),
@@ -512,6 +539,7 @@ pub fn create_avd(
         root_enabled: false,
         adb_enabled: true,
         writable_system: false,
+        identity: Default::default(),
         created_at: chrono::Utc::now().to_rfc3339(),
     })
 }

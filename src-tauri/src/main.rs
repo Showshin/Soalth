@@ -1,4 +1,5 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+#![recursion_limit = "512"]
 
 mod adb_bridge;
 mod api_server;
@@ -296,6 +297,8 @@ async fn set_device_identity(
             .ok_or("SDK not configured")?,
     );
     let serial = format!("emulator-{}", dev.port);
+    let store_c = store.inner().clone();
+    let device_id_c = device_id.clone();
 
     tauri::async_runtime::spawn_blocking(move || {
         // Restart adbd as root (google_apis only); Magisk `su` is the fallback for
@@ -336,6 +339,36 @@ async fn set_device_identity(
         }
         if let Some(v) = &sim_serial {
             set_prop("gsm.sim.serial", v)?;
+        }
+
+        // Persist edited identity fields so they are re-applied on future boots.
+        if let Some(mut d) = store_c.get(&device_id_c) {
+            if imei.is_some() {
+                d.identity.imei = imei;
+            }
+            if imei2.is_some() {
+                d.identity.imei2 = imei2;
+            }
+            if meid.is_some() {
+                d.identity.meid = meid;
+            }
+            if phone_number.is_some() {
+                d.identity.phone_number = phone_number;
+            }
+            if sim_operator.is_some() {
+                d.identity.sim_operator_numeric = sim_operator;
+            }
+            if sim_operator_name.is_some() {
+                d.identity.sim_operator_alpha = sim_operator_name.clone();
+                d.identity.carrier_name = sim_operator_name;
+            }
+            if sim_country.is_some() {
+                d.identity.iso_country = sim_country;
+            }
+            if sim_serial.is_some() {
+                d.identity.iccid = sim_serial;
+            }
+            let _ = store_c.update(&d);
         }
 
         Ok(())
@@ -684,6 +717,7 @@ async fn set_device_extras(
             .ok_or("SDK not configured")?,
     );
     let serial = format!("emulator-{}", dev.port);
+    let store_c = store.inner().clone();
     tauri::async_runtime::spawn_blocking(move || {
         let mut applied = vec![];
 
@@ -730,6 +764,21 @@ async fn set_device_extras(
 
         if applied.is_empty() {
             return Err("No values provided".into());
+        }
+        if let Some(mut d) = store_c.get(&id) {
+            if let Some(v) = android_id {
+                d.identity.android_id = Some(v);
+            }
+            if let Some(v) = wifi_mac {
+                d.identity.wifi_mac = Some(v);
+            }
+            if let Some(v) = timezone {
+                d.identity.timezone = Some(v);
+            }
+            if let Some(v) = locale {
+                d.identity.locale = Some(v);
+            }
+            let _ = store_c.update(&d);
         }
         Ok(applied.join("\n"))
     })
@@ -1453,6 +1502,7 @@ fn run() -> Res<()> {
         proxy_store: proxy_store.clone(),
         rec_store: rec_store.clone(),
         app_handle: Mutex::new(None),
+        identity_state: Arc::new(Mutex::new(std::collections::HashMap::new())),
     });
 
     {

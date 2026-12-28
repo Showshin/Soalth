@@ -133,13 +133,13 @@ fn tool_error(msg: impl Into<String>) -> Value {
     })
 }
 
-/// Complete catalog of 23 native Soalth MCP tools.
+/// Complete catalog of 25 native Soalth MCP tools.
 pub fn tool_definitions() -> Vec<Value> {
     vec![
         // ── Lifecycle ──
         json!({
             "name": "list_devices",
-            "description": "List all managed Android virtual devices (AVDs) with status, ADB port, API level, profile, and root state.",
+            "description": "ALWAYS call this FIRST before starting or creating any device. Lists all managed Soalth Android virtual devices (AVDs) with canonical IDs, status, ADB port, API level, profile, and any external emulators.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -158,7 +158,7 @@ pub fn tool_definitions() -> Vec<Value> {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Device ID." }
+                    "id": { "type": "string", "description": "Device ID or display name." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -167,18 +167,45 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "create_device",
-            "description": "Create a new Android virtual device (AVD) managed by Soalth with hardware GPU acceleration and smart RAM/CPU defaults.",
+            "description": "Create a NEW Android virtual device (AVD) managed by Soalth. DO NOT call this if list_devices already has a usable device — REUSE the existing device with start_device instead! If devices already exist, creation is refused unless allow_create_when_devices_exist=true is explicitly passed because the user asked for an additional emulator.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "name": { "type": "string", "description": "Display name for the new device (letters, digits, underscores, spaces)." },
                     "api_level": { "type": "integer", "description": "Android major API level (e.g. 37 for Android 17, 36 for Android 16, 35 for Android 15)." },
                     "api_id": { "type": "string", "description": "Optional exact SDK API segment (e.g. '37.2', '37.0', '36.1', '38.0-beta2')." },
-                    "profile": { "type": "string", "description": "Optional hardware/fingerprint profile name (e.g. 'Google Pixel 9 Pro')." },
+                    "profile": { "type": "string", "description": "Optional hardware/fingerprint profile name from list_profiles (e.g. 'Pixel 9 Pro'; brand-prefixed forms like 'Google Pixel 9 Pro' and case/spacing variations are accepted). Applies the profile's build fingerprint, hardware dimensions, and SIM identity defaults." },
                     "abi": { "type": "string", "description": "Optional ABI override (defaults to host native ABI)." },
                     "tag": { "type": "string", "description": "Optional system image tag (e.g. 'google_apis', 'google_apis_playstore', 'google_apis_ps16k')." },
                     "ram_mb": { "type": "integer", "description": "RAM allocation in MB (e.g. 3072 or 4096)." },
-                    "cpu_cores": { "type": "integer", "description": "Virtual CPU core count (e.g. 4)." }
+                    "cpu_cores": { "type": "integer", "description": "Virtual CPU core count (e.g. 4)." },
+                    "imei": { "type": "string", "description": "Primary IMEI (15 digits). Defaults to profile IMEI or a stable Luhn-valid seeded value." },
+                    "imei2": { "type": "string", "description": "Secondary IMEI (15 digits)." },
+                    "meid": { "type": "string", "description": "MEID (14 hex digits)." },
+                    "phone_number": { "type": "string", "description": "SIM phone number in E.164 form (e.g. +12125550123). Defaults coherent with the SIM country." },
+                    "iccid": { "type": "string", "description": "SIM ICCID (18-22 digits). Alias: sim_serial." },
+                    "imsi": { "type": "string", "description": "SIM IMSI (14-15 digits, starts with MCC+MNC)." },
+                    "sim_operator_alpha": { "type": "string", "description": "SIM operator display name (e.g. 'T-Mobile'). Alias: sim_operator_name." },
+                    "sim_operator_numeric": { "type": "string", "description": "SIM operator MCC+MNC numeric (e.g. '310260'). Alias: sim_operator." },
+                    "carrier_name": { "type": "string", "description": "Carrier name written to ro.carrier and SIM display/carrier fields." },
+                    "mcc": { "type": "string", "description": "Mobile country code (3 digits, e.g. '310'). Parsed from sim_operator_numeric when omitted." },
+                    "mnc": { "type": "string", "description": "Mobile network code (2-3 digits, e.g. '260'). Parsed from sim_operator_numeric when omitted." },
+                    "iso_country": { "type": "string", "description": "SIM ISO country code (2 letters, e.g. 'us'). Alias: sim_country." },
+                    "android_id": { "type": "string", "description": "Android ID (16 hex characters). Seeded randomly per AVD when omitted." },
+                    "wifi_mac": { "type": "string", "description": "Wi-Fi MAC address (e.g. 02:11:22:33:44:55). Seeded locally-administered per AVD when omitted." },
+                    "bluetooth_mac": { "type": "string", "description": "Bluetooth MAC address (e.g. 02:11:22:33:44:66). Seeded per AVD when omitted." },
+                    "bluetooth_name": { "type": "string", "description": "Bluetooth/device display name (defaults to model or display name)." },
+                    "serial": { "type": "string", "description": "Device serial number (defaults to a seeded 12-character value)." },
+                    "model": { "type": "string", "description": "Build model (e.g. 'Pixel 9 Pro'); defaults to the selected profile model." },
+                    "brand": { "type": "string", "description": "Build brand (e.g. 'google')." },
+                    "manufacturer": { "type": "string", "description": "Build manufacturer (e.g. 'Google')." },
+                    "device": { "type": "string", "description": "Build device codename (e.g. 'caiman')." },
+                    "fingerprint": { "type": "string", "description": "Full Android build fingerprint (brand/product/device:release/id/incremental:type/tags)." },
+                    "timezone": { "type": "string", "description": "IANA timezone (e.g. 'America/New_York'). Defaults coherent with the profile/locale country." },
+                    "locale": { "type": "string", "description": "BCP-47 locale (e.g. 'en-US'). Defaults coherent with the SIM country." },
+                    "latitude": { "type": "number", "minimum": -90, "maximum": 90, "description": "Initial mock GPS latitude (-90..90); requires longitude." },
+                    "longitude": { "type": "number", "minimum": -180, "maximum": 180, "description": "Initial mock GPS longitude (-180..180); requires latitude." },
+                    "allow_create_when_devices_exist": { "type": "boolean", "description": "Must be true to create an additional device when Soalth already has existing device(s). Only set true if the user explicitly asked to create a brand-new emulator." }
                 },
                 "required": ["name"],
                 "additionalProperties": false
@@ -187,13 +214,15 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "start_device",
-            "description": "Start a stopped Soalth-managed Android virtual device (always use this instead of running emulator.exe directly so UI, 60 FPS Display Popup, and library state stay synchronized).",
+            "description": "Start (or focus if already running) an existing Soalth-managed Android virtual device. Always prefer this over create_device, and never launch emulator.exe directly so UI, 60 FPS Display Popup, and library state stay synchronized.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "id": { "type": "string", "description": "Device ID to start." },
+                    "id": { "type": "string", "description": "Device ID or display name (from list_devices)." },
                     "headless": { "type": "boolean", "description": "Start without opening Soalth's Display Popup window (default false)." },
-                    "cold_boot": { "type": "boolean", "description": "Bypass Quick Boot snapshot and perform a clean cold boot (default false)." }
+                    "cold_boot": { "type": "boolean", "description": "Bypass Quick Boot snapshot and perform a clean cold boot (default false)." },
+                    "wait_until_ready": { "type": "boolean", "description": "If true, wait until Android finishes booting AND identity provisioning completes, then return status='running' (default false: returns immediately with status='starting')." },
+                    "timeout_secs": { "type": "integer", "minimum": 5, "maximum": 600, "description": "Maximum wait time when wait_until_ready=true (default 360 seconds; first boot with identity provisioning may reboot twice)." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
@@ -272,7 +301,7 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "ui_tree",
-            "description": "Dump the current Android UI accessibility hierarchy (uiautomator XML) to inspect visible text, resource-ids, and exact tap bounds.",
+            "description": "Dump the current Android UI accessibility hierarchy (uiautomator XML) to inspect visible text, resource-ids, and exact tap bounds. Dumps to a device temp file and returns the XML (with uiautomator diagnostics if the dump fails).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -361,28 +390,30 @@ pub fn tool_definitions() -> Vec<Value> {
         // ── ADB & Apps ──
         json!({
             "name": "adb_shell",
-            "description": "Execute an adb shell command on a running Android device.",
+            "description": "Execute an adb shell command on a running Android device. Required parameter name is `cmd` (alias `command` is also accepted).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Running device ID." },
-                    "cmd": { "type": "string", "description": "Shell command to execute inside Android." }
+                    "cmd": { "type": "string", "description": "Shell command to execute inside Android (preferred parameter name: `cmd`)." },
+                    "command": { "type": "string", "description": "Alias for `cmd`." }
                 },
-                "required": ["id", "cmd"],
+                "required": ["id"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
         }),
         json!({
             "name": "install_apk",
-            "description": "Install a local .apk file onto a running Android device.",
+            "description": "Install a local .apk file onto a running Android device. Required parameter name is `apk_path` (alias `path` is also accepted).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Running device ID." },
-                    "apk_path": { "type": "string", "description": "Absolute host file path to the .apk file." }
+                    "apk_path": { "type": "string", "description": "Absolute host file path to the .apk file (preferred parameter name: `apk_path`)." },
+                    "path": { "type": "string", "description": "Alias for `apk_path`." }
                 },
-                "required": ["id", "apk_path"],
+                "required": ["id"],
                 "additionalProperties": false
             },
             "annotations": { "readOnlyHint": false, "destructiveHint": false }
@@ -403,18 +434,47 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "get_logcat",
-            "description": "Read recent Android logcat entries from a running device.",
+            "description": "Read recent Android logcat entries from a running device with optional line count, substring/alternation filter, and buffer clearing.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Running device ID." },
-                    "lines": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Number of recent logcat lines (default 150)." },
-                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter." }
+                    "lines": { "type": "integer", "minimum": 1, "maximum": 2000, "description": "Number of recent logcat lines to read (default 150)." },
+                    "filter": { "type": "string", "description": "Optional case-insensitive substring filter; supports `|`-separated alternatives (e.g. 'FATAL EXCEPTION|VerifyError')." },
+                    "grep": { "type": "string", "description": "Alias for `filter`." },
+                    "clear": { "type": "boolean", "description": "If true, clear the device logcat buffer after returning the requested lines (default false)." }
                 },
                 "required": ["id"],
                 "additionalProperties": false
             },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
+        }),
+        // ── System Images ──
+        json!({
+            "name": "list_system_images",
+            "description": "List available (and locally installed) Android SDK system images for create_device. Call this when list_devices is empty or create_device reports a missing system image, then install one with install_system_image.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "description": "Optional case-insensitive substring filter matching api_id, tag, abi, or description (e.g. '37', 'google_apis', 'x86_64')." },
+                    "installed_only": { "type": "boolean", "description": "If true, return only images already installed locally (default false)." }
+                },
+                "additionalProperties": false
+            },
             "annotations": { "readOnlyHint": true, "destructiveHint": false }
+        }),
+        json!({
+            "name": "install_system_image",
+            "description": "Download and install an Android SDK system image package (e.g. 'system-images;android-37.0;google_apis;x86_64') using Soalth's 8-thread native downloader with SHA-1 verification. Call list_system_images first to get the exact package name.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "package": { "type": "string", "description": "Exact SDK package path: system-images;android-<api_id>;<tag>;<abi>." }
+                },
+                "required": ["package"],
+                "additionalProperties": false
+            },
+            "annotations": { "readOnlyHint": false, "destructiveHint": false }
         }),
         // ── Identity, GPS & Network ──
         json!({
@@ -431,12 +491,12 @@ pub fn tool_definitions() -> Vec<Value> {
         }),
         json!({
             "name": "apply_profile",
-            "description": "Apply a hardware/identity fingerprint profile to a running device.",
+            "description": "Apply a hardware/identity fingerprint profile (and persist it for future boots) on a running device.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "id": { "type": "string", "description": "Running device ID." },
-                    "profile_name": { "type": "string", "description": "Exact profile name from list_profiles." }
+                    "profile_name": { "type": "string", "description": "Profile name from list_profiles (display name or brand-prefixed name, case-insensitive)." }
                 },
                 "required": ["id", "profile_name"],
                 "additionalProperties": false
@@ -568,15 +628,36 @@ fn sdk_path_of(state: &AppState) -> Result<PathBuf, String> {
         .ok_or_else(|| "SDK not configured".to_string())
 }
 
-fn running_device(state: &AppState, id: &str) -> Result<(u16, String), String> {
+fn resolve_device_or_err(state: &AppState, raw: &str) -> Result<String, String> {
+    state.resolve_device_id(raw).ok_or_else(|| {
+        let existing: Vec<String> = state
+            .device_store
+            .list()
+            .unwrap_or_default()
+            .into_iter()
+            .map(|d| format!("'{}' (id='{}', {})", d.display_name, d.id, d.status))
+            .collect();
+        if existing.is_empty() {
+            format!("Device not found: {raw}")
+        } else {
+            format!(
+                "Device not found: {raw}. Existing Soalth device(s): {}",
+                existing.join(", ")
+            )
+        }
+    })
+}
+
+fn running_device(state: &AppState, raw_id: &str) -> Result<(u16, String), String> {
+    let id = resolve_device_or_err(state, raw_id)?;
     let dev = state
         .device_store
-        .get(id)
-        .ok_or_else(|| format!("Device not found: {id}"))?;
+        .get(&id)
+        .ok_or_else(|| format!("Device not found: {raw_id}"))?;
     if dev.status != "running" || dev.port == 0 {
         return Err(format!(
-            "Device '{id}' must be running (current status: {})",
-            dev.status
+            "Device '{}' (id='{id}') must be running (current status: {}). Call start_device(id='{id}') first.",
+            dev.display_name, dev.status
         ));
     }
     Ok((dev.port, format!("emulator-{}", dev.port)))
@@ -651,6 +732,53 @@ pub fn normalize_keyevent(raw: &str) -> Result<String, String> {
     }
 }
 
+/// Dump the Android UI hierarchy to a temp file and return its XML.
+/// API 34+ `uiautomator dump /dev/tty` no longer prints XML (only a status line), so file-based
+/// dump is primary and `/dev/tty` is kept as a legacy fallback; failures include raw diagnostics.
+fn dump_ui_tree(sdk: &std::path::Path, serial: &str) -> Result<String, String> {
+    let remote = "/data/local/tmp/soalth_ui_dump.xml";
+    let dump_diag = match adb_bridge::shell(
+        sdk,
+        serial,
+        &format!("rm -f {remote}; uiautomator dump {remote} 2>&1"),
+    ) {
+        Ok(out) => out.trim().to_string(),
+        Err(e) => format!("uiautomator dump error: {e}"),
+    };
+    let file_out = adb_bridge::shell(sdk, serial, &format!("cat {remote} 2>&1; rm -f {remote}"));
+    let file_diag = match &file_out {
+        Ok(out) => {
+            let trimmed = out.trim();
+            if trimmed.starts_with("<?xml") || trimmed.starts_with("<hierarchy") {
+                return Ok(trimmed.to_string());
+            }
+            trimmed.chars().take(200).collect::<String>()
+        }
+        Err(e) => format!("cat {remote} error: {e}"),
+    };
+    if let Ok(legacy) = adb_bridge::shell(sdk, serial, "uiautomator dump /dev/tty 2>&1") {
+        if let Some(pos) = legacy.find("<?xml") {
+            let xml = legacy[pos..].trim();
+            if xml.contains("</hierarchy>") {
+                return Ok(xml.to_string());
+            }
+        }
+    }
+    Err(format!(
+        "UI hierarchy dump failed. uiautomator output: {}; file output: {}",
+        if dump_diag.is_empty() {
+            "(empty)"
+        } else {
+            &dump_diag
+        },
+        if file_diag.is_empty() {
+            "(empty)"
+        } else {
+            &file_diag
+        }
+    ))
+}
+
 fn execute_tool(state: &AppState, name: &str, args: &Value) -> Value {
     match execute_tool_inner(state, name, args) {
         Ok(v) => v,
@@ -668,18 +796,24 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             }
             let external = state.discover_external_avds();
             let mut payload = json!({ "devices": list, "count": list.len() });
+            if !list.is_empty() {
+                payload["hint"] = json!(
+                    "Reuse an existing managed device above with start_device(id=...) instead of calling create_device."
+                );
+            }
             if !external.is_empty() {
                 payload["external_emulators"] = json!(external);
             }
             Ok(tool_json(&payload))
         }
         "get_device" => {
-            let id = require_str(args, "id")?;
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
             let dev = state
                 .device_store
-                .get(id)
-                .ok_or_else(|| format!("Device not found: {id}"))?;
-            let ini_path = state.device_store.devices_dir.join(id).join("config.ini");
+                .get(&id)
+                .ok_or_else(|| format!("Device not found: {raw_id}"))?;
+            let ini_path = state.device_store.devices_dir.join(&id).join("config.ini");
             let mut resources = serde_json::Map::new();
             if let Ok(raw) = fs::read_to_string(ini_path) {
                 for line in raw.lines() {
@@ -688,8 +822,10 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                     }
                 }
             }
+            let identity = dev.identity.clone();
             Ok(tool_json(&json!({
                 "device": dev,
+                "identity": identity,
                 "resources": Value::Object(resources),
             })))
         }
@@ -714,11 +850,33 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
         }
         "create_device" => {
             let _ = require_str(args, "name")?;
+            let allow_extra = args
+                .get("allow_create_when_devices_exist")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let existing = state.device_store.list()?;
+            if !existing.is_empty() && !allow_extra {
+                let summary: Vec<String> = existing
+                    .iter()
+                    .map(|d| {
+                        format!(
+                            "{} (id='{}', API {}, status='{}')",
+                            d.display_name, d.id, d.api_level, d.status
+                        )
+                    })
+                    .collect();
+                let first_id = &existing[0].id;
+                return Err(format!(
+                    "Refused to auto-create a duplicate device because Soalth already has existing device(s): {}. Reuse an existing device via start_device(id='{first_id}') instead of creating a new one. Only pass allow_create_when_devices_exist=true if the user explicitly asked to create an additional emulator.",
+                    summary.join(", ")
+                ));
+            }
             let data = state.execute("create", "", args.clone())?;
             Ok(tool_json(&data))
         }
         "start_device" => {
-            let id = require_str(args, "id")?;
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
             let headless = args
                 .get("headless")
                 .and_then(Value::as_bool)
@@ -727,37 +885,169 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                 .get("cold_boot")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let data = state.execute(
-                "start",
-                id,
-                json!({ "headless": headless, "cold_boot": cold_boot }),
-            )?;
-            Ok(tool_json(&data))
+            let wait = args
+                .get("wait_until_ready")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let timeout_secs = args
+                .get("timeout_secs")
+                .and_then(Value::as_u64)
+                .unwrap_or(360)
+                .clamp(5, 600);
+            let mut data: Option<Value> = None;
+            // Idempotent start for MCP agents: if the device is already running/booting
+            // (and cold_boot was not requested), focus Soalth's Display Popup and return OK.
+            let mut already = false;
+            if !cold_boot {
+                if let Some(dev) = state.device_store.get(&id) {
+                    if dev.port != 0
+                        && matches!(dev.status.as_str(), "running" | "starting" | "booting")
+                    {
+                        if !headless {
+                            if let Ok(guard) = state.app_handle.lock() {
+                                if let Some(app) = guard.as_ref() {
+                                    let app_c = app.clone();
+                                    let id_c = dev.id.clone();
+                                    let name_c = dev.display_name.clone();
+                                    let port_c = dev.port;
+                                    let _ = app.run_on_main_thread(move || {
+                                        let _ = crate::studio::open_display_window_for(
+                                            &app_c, &id_c, &name_c, port_c,
+                                        );
+                                    });
+                                }
+                            }
+                        }
+                        if !wait {
+                            return Ok(tool_json(&json!({
+                                "id": dev.id,
+                                "port": dev.port,
+                                "status": dev.status,
+                                "already_running": dev.status == "running",
+                            })));
+                        }
+                        already = true;
+                        data = Some(json!({
+                            "id": dev.id,
+                            "port": dev.port,
+                            "status": dev.status,
+                            "already_running": dev.status == "running",
+                        }));
+                    }
+                }
+            }
+            if !already {
+                data = Some(state.execute(
+                    "start",
+                    &id,
+                    json!({ "headless": headless, "cold_boot": cold_boot }),
+                )?);
+            }
+            if !wait {
+                return Ok(tool_json(&data.unwrap_or(Value::Null)));
+            }
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(timeout_secs);
+            loop {
+                let Some(dev) = state.device_store.get(&id) else {
+                    return Err(format!("Device not found: {raw_id}"));
+                };
+                if dev.status == "failed" {
+                    return Err(format!(
+                        "Device '{}' failed to start. See get_device / ui logs.",
+                        dev.display_name
+                    ));
+                }
+                if dev.status == "stopped" {
+                    return Err(format!(
+                        "Device '{}' was stopped while waiting to become ready",
+                        dev.display_name
+                    ));
+                }
+                if dev.status == "running" && dev.port != 0 {
+                    let key = format!("{}:{}", dev.id, dev.port);
+                    let existing = state
+                        .identity_state
+                        .lock()
+                        .ok()
+                        .and_then(|st| st.get(&key).cloned());
+                    let has_identity =
+                        !dev.identity.is_empty() || dev.fingerprint_profile.is_some();
+                    if !has_identity {
+                        let mut payload = data.take().unwrap_or_else(|| json!({}));
+                        payload["id"] = json!(dev.id);
+                        payload["port"] = json!(dev.port);
+                        payload["status"] = json!("running");
+                        payload["ready"] = json!(true);
+                        return Ok(tool_json(&payload));
+                    }
+                    match existing.as_deref() {
+                        Some(s) if s.starts_with("done:") || s.starts_with("error:") => {
+                            let mut payload = data.take().unwrap_or_else(|| json!({}));
+                            payload["id"] = json!(dev.id);
+                            payload["port"] = json!(dev.port);
+                            payload["status"] = json!("running");
+                            payload["ready"] = json!(true);
+                            payload["identity_provisioning"] = json!(s);
+                            return Ok(tool_json(&payload));
+                        }
+                        Some(_) => {}
+                        None => {
+                            let sdk_path = sdk_path_of(state)?;
+                            let entry = crate::service::run_identity_provision(
+                                &state.device_store,
+                                &state.identity_state,
+                                &sdk_path,
+                                &dev,
+                            );
+                            if entry.starts_with("done:") || entry.starts_with("error:") {
+                                let mut payload = data.take().unwrap_or_else(|| json!({}));
+                                payload["id"] = json!(dev.id);
+                                payload["port"] = json!(dev.port);
+                                payload["status"] = json!("running");
+                                payload["ready"] = json!(true);
+                                payload["identity_provisioning"] = json!(entry);
+                                return Ok(tool_json(&payload));
+                            }
+                        }
+                    }
+                }
+                if std::time::Instant::now() >= deadline {
+                    return Err(format!(
+                        "Timed out after {timeout_secs}s waiting for '{}' to become ready (current status: {})",
+                        dev.display_name, dev.status
+                    ));
+                }
+                std::thread::sleep(std::time::Duration::from_millis(700));
+            }
         }
         "stop_device" => {
-            let id = require_str(args, "id")?;
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
             let force = args.get("force").and_then(Value::as_bool).unwrap_or(false);
-            let data = state.execute("stop", id, json!({ "force": force }))?;
+            let data = state.execute("stop", &id, json!({ "force": force }))?;
             Ok(tool_json(&data))
         }
         "clone_device" => {
-            let id = require_str(args, "id")?;
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
             let target_name = require_str(args, "name")?;
-            let data = state.execute("clone", id, json!({ "name": target_name }))?;
+            let data = state.execute("clone", &id, json!({ "name": target_name }))?;
             Ok(tool_json(&data))
         }
         "delete_device" => {
-            let id = require_str(args, "id")?;
-            let data = state.execute("delete", id, Value::Null)?;
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
+            let data = state.execute("delete", &id, Value::Null)?;
             Ok(tool_json(&data))
         }
         "snapshot" => {
-            let id = require_str(args, "id")?;
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
             let action = require_str(args, "action")?;
             let snap_name = args.get("name").and_then(Value::as_str).unwrap_or("");
             let data = state.execute(
                 "snapshot",
-                id,
+                &id,
                 json!({ "action": action, "name": snap_name }),
             )?;
             Ok(tool_json(&data))
@@ -794,16 +1084,8 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             let id = require_str(args, "id")?;
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
-            let out = adb_bridge::shell(
-                &sdk_path,
-                &serial,
-                "uiautomator dump /dev/tty 2>/dev/null | sed 's/UI hierchary dumped to: \\/dev\\/tty//'",
-            )?;
-            let trimmed = out.trim();
-            if trimmed.is_empty() {
-                return Err("UI hierarchy dump returned empty output".into());
-            }
-            Ok(tool_text(trimmed))
+            let xml = dump_ui_tree(&sdk_path, &serial)?;
+            Ok(tool_text(xml))
         }
         "tap" => {
             let id = require_str(args, "id")?;
@@ -879,7 +1161,16 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
         }
         "adb_shell" => {
             let id = require_str(args, "id")?;
-            let cmd = require_str(args, "cmd")?;
+            let cmd = args
+                .get("cmd")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    args.get("command")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .ok_or("Missing required string argument: cmd (alias: command)")?;
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
             let out = adb_bridge::shell(&sdk_path, &serial, cmd)?;
@@ -887,7 +1178,16 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
         }
         "install_apk" => {
             let id = require_str(args, "id")?;
-            let apk_path = require_str(args, "apk_path")?;
+            let apk_path = args
+                .get("apk_path")
+                .and_then(Value::as_str)
+                .filter(|s| !s.trim().is_empty())
+                .or_else(|| {
+                    args.get("path")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty())
+                })
+                .ok_or("Missing required string argument: apk_path (alias: path)")?;
             let (_port, serial) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
             let out = adb_bridge::install_apk(&sdk_path, &serial, apk_path)?;
@@ -922,38 +1222,131 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                 .and_then(Value::as_u64)
                 .unwrap_or(150)
                 .clamp(1, 2000);
-            let filter = args
+            let filter_raw = args
                 .get("filter")
                 .and_then(Value::as_str)
+                .or_else(|| args.get("grep").and_then(Value::as_str))
                 .unwrap_or("")
                 .trim()
                 .to_lowercase();
+            let terms: Vec<&str> = filter_raw
+                .split('|')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .collect();
+            let clear = args.get("clear").and_then(Value::as_bool).unwrap_or(false);
             let (port, _) = running_device(state, id)?;
             let sdk_path = sdk_path_of(state)?;
             let count = lines.to_string();
             let raw = command(&sdk_path, port, &["logcat", "-d", "-t", &count])?;
-            let text = if filter.is_empty() {
+            let text = if terms.is_empty() {
                 raw
             } else {
                 raw.lines()
-                    .filter(|l| l.to_lowercase().contains(&filter))
+                    .filter(|l| {
+                        let lower = l.to_lowercase();
+                        terms.iter().any(|t| lower.contains(t))
+                    })
                     .collect::<Vec<_>>()
                     .join("\n")
             };
+            if clear {
+                let _ = command(&sdk_path, port, &["logcat", "-c"]);
+            }
             Ok(tool_text(text))
         }
-        "apply_profile" => {
-            let id = require_str(args, "id")?;
-            let profile_name = require_str(args, "profile_name")?;
-            let (_port, serial) = running_device(state, id)?;
+        "list_system_images" => {
             let sdk_path = sdk_path_of(state)?;
+            let q = args
+                .get("query")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .trim()
+                .to_lowercase();
+            let installed_only = args
+                .get("installed_only")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
+            let mut images = sdk::list_available_images(&sdk_path)?;
+            if installed_only {
+                images.retain(|i| i.installed);
+            }
+            if !q.is_empty() {
+                images.retain(|i| {
+                    i.api_id.to_lowercase().contains(&q)
+                        || i.tag.to_lowercase().contains(&q)
+                        || i.abi.to_lowercase().contains(&q)
+                        || i.description.to_lowercase().contains(&q)
+                });
+            }
+            Ok(tool_json(
+                &json!({ "images": images, "count": images.len() }),
+            ))
+        }
+        "install_system_image" => {
+            let package = require_str(args, "package")?;
+            if !crate::service::package(package) {
+                return Err(
+                    "Invalid package. Expected system-images;android-<api_id>;<tag>;<abi> (e.g. system-images;android-37.0;google_apis;x86_64)"
+                        .into(),
+                );
+            }
+            let sdk_path = match sdk_path_of(state) {
+                Ok(p) => p,
+                Err(_) => {
+                    let def = sdk::default_sdk_dir()
+                        .ok_or("SDK not configured and default Android SDK location not found")?;
+                    if let Ok(mut cfg) = state.config.lock() {
+                        cfg.sdk_path = Some(def.to_string_lossy().to_string());
+                        let _ = config::save(&paths::config_file(), &cfg);
+                    }
+                    def
+                }
+            };
+            let app = state.app_handle.lock().ok().and_then(|g| g.clone());
+            let pkg = package.to_string();
+            if let Some(app) = app {
+                sdk::install_system_image(&app, &sdk_path, &pkg)?;
+            } else {
+                sdk::install_system_image_cli(&sdk_path, &pkg)?;
+            }
+            sdk::invalidate_image_cache();
+            Ok(tool_json(&json!({
+                "package": package,
+                "installed": true,
+                "sdk_path": sdk_path.to_string_lossy(),
+            })))
+        }
+        "apply_profile" => {
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
+            let profile_name = require_str(args, "profile_name")?;
+            let dev = state
+                .device_store
+                .get(&id)
+                .ok_or_else(|| format!("Device not found: {raw_id}"))?;
+            if dev.status != "running" || dev.port == 0 {
+                return Err(format!(
+                    "Device '{}' must be running (current status: {})",
+                    dev.display_name, dev.status
+                ));
+            }
+            let sdk_path = sdk_path_of(state)?;
+            let serial = format!("emulator-{}", dev.port);
             let profiles = fingerprint::list_profiles(&paths::profiles_dir());
-            let profile = profiles
-                .into_iter()
-                .find(|p| p.name == profile_name)
-                .ok_or_else(|| format!("Profile not found: {profile_name}"))?;
-            let summary = fingerprint::apply_to_device(&sdk_path, &serial, &profile)?;
-            Ok(tool_text(summary))
+            let profile = fingerprint::resolve_profile(&profiles, profile_name)?;
+            let identity =
+                fingerprint::build_identity(Some(&profile), &json!({}), &dev.display_name)?;
+            let summary = fingerprint::apply_identity_runtime(&sdk_path, &serial, &identity)?;
+            if let Some(mut updated) = state.device_store.get(&id) {
+                updated.identity = identity;
+                updated.fingerprint_profile = Some(profile.name.clone());
+                let _ = state.device_store.update(&updated);
+            }
+            Ok(tool_text(format!(
+                "Applied profile '{}' to {id}: {summary}",
+                profile.name
+            )))
         }
         "set_gps" => {
             let id = require_str(args, "id")?;
@@ -970,7 +1363,8 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             )))
         }
         "set_proxy" => {
-            let id = require_str(args, "id")?;
+            let raw_id = require_str(args, "id")?;
+            let id = resolve_device_or_err(state, raw_id)?;
             let enabled = args
                 .get("enabled")
                 .and_then(Value::as_bool)
@@ -982,7 +1376,7 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             let port = args.get("port").and_then(Value::as_u64).unwrap_or(8080);
             let data = state.execute(
                 "proxy",
-                id,
+                &id,
                 json!({ "enabled": enabled, "host": host, "port": port }),
             )?;
             Ok(tool_json(&data))
@@ -1152,7 +1546,7 @@ async fn handle_rpc_message(state: Arc<AppState>, msg: Value) -> (Option<Value>,
                     "name": "soalth",
                     "version": env!("CARGO_PKG_VERSION")
                 },
-                "instructions": "Soalth native Android Emulator Studio MCP server. Always create, start, and stop AVDs via Soalth MCP tools (list_devices, create_device, start_device, stop_device) instead of invoking emulator.exe directly so the Soalth UI, library database, and 60 FPS Display Popup remain synchronized."
+                "instructions": "Soalth native Android Emulator Studio MCP server. ALWAYS call list_devices first and REUSE an existing Soalth device via start_device(id=...) instead of calling create_device. NEVER create a new device if a usable device already exists unless the user explicitly asked for a new emulator. NEVER run avdmanager or emulator.exe directly via shell — always manage devices through Soalth MCP so the UI, library, and 60 FPS Display Popup stay synchronized."
             });
             (Some(jsonrpc_ok(req_id, result)), Some(sid))
         }

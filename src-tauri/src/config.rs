@@ -23,7 +23,7 @@ impl Default for Config {
             devices_dir: "devices".to_string(),
             api_server_port: 8080,
             default_headless: false,
-            auto_start_api: false,
+            auto_start_api: true,
             default_api_level: 34,
             default_abi: native_abi().into(),
             default_tag: "google_apis".to_string(),

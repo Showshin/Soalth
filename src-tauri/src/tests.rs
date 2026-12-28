@@ -15,6 +15,7 @@ fn fixture() -> (tempfile::TempDir, Device) {
         root_enabled: false,
         adb_enabled: true,
         writable_system: false,
+        identity: Default::default(),
         created_at: "2026-12-14".into(),
     };
     let dir = tmp.path().join("alpha");
@@ -34,6 +35,7 @@ fn state(dir: &std::path::Path) -> AppState {
         proxy_store: Arc::new(ProxyStore::new(dir.join("proxy.json")).unwrap()),
         rec_store: Arc::new(RecordingStore::new()),
         app_handle: Mutex::new(None),
+        identity_state: Arc::new(Mutex::new(std::collections::HashMap::new())),
     }
 }
 #[test]
@@ -409,23 +411,42 @@ fn cancel_test_lock() -> &'static tokio::sync::RwLock<()> {
 
 struct AvdHomeGuard {
     _lock: std::sync::MutexGuard<'static, ()>,
+    restore: Vec<(&'static str, Option<std::ffi::OsString>)>,
 }
 
 impl AvdHomeGuard {
     fn set(path: &std::path::Path) -> Self {
+        Self::set_vars(&[("ANDROID_AVD_HOME", Some(path.as_os_str().to_os_string()))])
+    }
+    fn set_vars(vars: &[(&'static str, Option<std::ffi::OsString>)]) -> Self {
         static LOCK: std::sync::OnceLock<std::sync::Mutex<()>> = std::sync::OnceLock::new();
         let lock = LOCK
             .get_or_init(|| std::sync::Mutex::new(()))
             .lock()
             .unwrap_or_else(|e| e.into_inner());
-        std::env::set_var("ANDROID_AVD_HOME", path);
-        Self { _lock: lock }
+        let mut restore = Vec::new();
+        for (k, v) in vars {
+            restore.push((*k, std::env::var_os(k)));
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+        Self {
+            _lock: lock,
+            restore,
+        }
     }
 }
 
 impl Drop for AvdHomeGuard {
     fn drop(&mut self) {
-        std::env::remove_var("ANDROID_AVD_HOME");
+        for (k, old) in &self.restore {
+            match old {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
     }
 }
 
@@ -718,6 +739,8 @@ fn native_avd_creation_is_instant_and_writes_optimal_config() {
         Some(420),
         true,
         &hw,
+        None,
+        None,
         &devices_dir,
     )
     .unwrap();
@@ -776,7 +799,7 @@ async fn mcp_streamable_http_full_lifecycle() {
     .await;
     assert_eq!(info["name"], "soalth");
     assert_eq!(info["transport"], "streamable-http");
-    assert_eq!(info["toolsCount"], 23);
+    assert_eq!(info["toolsCount"], 25);
     assert_eq!(info["resourcesCount"], 4);
     assert_eq!(info["promptsCount"], 2);
 
@@ -828,7 +851,7 @@ async fn mcp_streamable_http_full_lifecycle() {
     .await;
     assert_eq!(notif_resp.status(), 202);
 
-    // 5. tools/list returns all 23 tools with valid inputSchema (using x-api-token header too)
+    // 5. tools/list returns all 25 tools with valid inputSchema (using x-api-token header too)
     let tools_body: Value = test::call_and_read_body_json(
         &app,
         test::TestRequest::post()
@@ -839,7 +862,7 @@ async fn mcp_streamable_http_full_lifecycle() {
     )
     .await;
     let tools = tools_body["result"]["tools"].as_array().unwrap();
-    assert_eq!(tools.len(), 23);
+    assert_eq!(tools.len(), 25);
     assert!(tools.iter().all(|t| t["inputSchema"]["type"] == "object"));
 
     // 6. tools/call -> list_devices & get_device
@@ -1447,6 +1470,27 @@ fn clean_uninstall_plan_and_selective_execution_respect_guards() {
     let _guard = cancel_test_lock().blocking_write();
 
     let (tmp, d) = fixture();
+    // Isolate global env paths so cleanup never touches the real user's AVD pointers or config.
+    let avd_home = tmp.path().join("avd_home");
+    fs::create_dir_all(&avd_home).unwrap();
+    let soalth_home = tmp.path().join("soalth_home");
+    let profiles_copy = soalth_home.join("profiles");
+    fs::create_dir_all(&profiles_copy).unwrap();
+    if let Ok(entries) = fs::read_dir(PathBuf::from("../profiles")) {
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.extension().is_some_and(|e| e == "json") {
+                let _ = fs::copy(&p, profiles_copy.join(entry.file_name()));
+            }
+        }
+    }
+    let _env_guard = AvdHomeGuard::set_vars(&[
+        (
+            "ANDROID_AVD_HOME",
+            Some(avd_home.as_os_str().to_os_string()),
+        ),
+        ("SOALTH_HOME", Some(soalth_home.as_os_str().to_os_string())),
+    ]);
     let sdk_tmp = tempfile::tempdir().unwrap();
     let sdk_dir = sdk_tmp.path().join("sdk");
     let img_dir = sdk_dir.join("system-images/android-35/google_apis_playstore/x86_64");
@@ -2696,6 +2740,8 @@ fn modern_android_sdk_api_36_1_37_38_beta_and_ps16k_supported() {
         Some(420),
         true,
         &avd_manager::HardwareOptions::default(),
+        None,
+        None,
         &devices_dir,
     )
     .unwrap();
@@ -2759,4 +2805,463 @@ fn discover_external_avds_surfaces_unmanaged_avds_and_excludes_managed_ones() {
     assert_eq!(external[0]["avd_name"], "Chess");
     assert_eq!(external[0]["api_level"], 36);
     assert_eq!(external[0]["status"], "stopped");
+}
+
+#[actix_web::test]
+async fn mcp_enforces_device_reuse_case_insensitive_lookup_and_idempotent_start() {
+    use actix_web::{test, web, App};
+    let _guard = api_test_lock().lock().await;
+    assert!(
+        config::Config::default().auto_start_api,
+        "auto_start_api must default to true so agents can reach Soalth MCP immediately"
+    );
+
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("soalth");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.ini"),
+        "image.sysdir.1=system-images/android-37.2/google_apis/x86_64/\nhw.ramSize=4096\n",
+    )
+    .unwrap();
+    let dev = Device {
+        id: "soalth".into(),
+        display_name: "SoAlth".into(),
+        avd_name: "soalth_soalth".into(),
+        profile: None,
+        fingerprint_profile: None,
+        api_level: 37,
+        status: "running".into(),
+        port: 5554,
+        root_enabled: false,
+        adb_enabled: true,
+        writable_system: false,
+        identity: Default::default(),
+        created_at: "2026-12-28".into(),
+    };
+
+    let s = state(tmp.path());
+    s.device_store.insert(&dev).unwrap();
+    assert_eq!(s.resolve_device_id("SoAlth").as_deref(), Some("soalth"));
+    assert_eq!(s.resolve_device_id("soalth").as_deref(), Some("soalth"));
+    assert_eq!(
+        s.resolve_device_id("soalth_soalth").as_deref(),
+        Some("soalth")
+    );
+
+    *api_server::API_TOKEN.lock().unwrap() = Some("reuse-token".into());
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(s))
+            .configure(api_server::configure_routes),
+    )
+    .await;
+
+    // 1. Calling create_device when SoAlth already exists MUST be blocked with reuse instructions.
+    let create_res: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer reuse-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 10,
+                "method": "tools/call",
+                "params": {
+                    "name": "create_device",
+                    "arguments": { "name": "NewTestPhone", "api_level": 37 }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(create_res["result"]["isError"], true);
+    let err_txt = create_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        err_txt.contains("Refused to auto-create") && err_txt.contains("start_device(id='soalth')"),
+        "unexpected create guard text: {err_txt}"
+    );
+
+    // 2. Calling get_device with display name "SoAlth" resolves to canonical id "soalth".
+    let get_res: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer reuse-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 11,
+                "method": "tools/call",
+                "params": {
+                    "name": "get_device",
+                    "arguments": { "id": "SoAlth" }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(get_res["result"]["isError"], false);
+    assert_eq!(
+        get_res["result"]["structuredContent"]["device"]["id"],
+        "soalth"
+    );
+
+    // 3. Calling start_device("SoAlth") on already-running device returns idempotent OK.
+    let start_res: Value = test::call_and_read_body_json(
+        &app,
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer reuse-token"))
+            .set_json(json!({
+                "jsonrpc": "2.0",
+                "id": 12,
+                "method": "tools/call",
+                "params": {
+                    "name": "start_device",
+                    "arguments": { "id": "SoAlth" }
+                }
+            }))
+            .to_request(),
+    )
+    .await;
+    assert_eq!(start_res["result"]["isError"], false);
+    assert_eq!(start_res["result"]["structuredContent"]["id"], "soalth");
+    assert_eq!(
+        start_res["result"]["structuredContent"]["already_running"],
+        true
+    );
+}
+
+fn luhn_imei_ok(imei: &str) -> bool {
+    if imei.len() != 15 || !imei.bytes().all(|b| b.is_ascii_digit()) {
+        return false;
+    }
+    let mut sum = 0u32;
+    for (i, ch) in imei.chars().enumerate() {
+        let mut d = ch.to_digit(10).unwrap();
+        if i % 2 == 1 {
+            d *= 2;
+            if d > 9 {
+                d -= 9;
+            }
+        }
+        sum += d;
+    }
+    sum % 10 == 0
+}
+
+#[test]
+fn identity_profile_resolution_and_coherent_defaults() {
+    let profiles = fingerprint::list_profiles(&PathBuf::from("../profiles"));
+    let p = fingerprint::resolve_profile(&profiles, "Google Pixel 9 Pro").unwrap();
+    assert_eq!(p.name, "Pixel 9 Pro");
+    assert_eq!(
+        fingerprint::resolve_profile(&profiles, "google pixel 9 pro")
+            .unwrap()
+            .name,
+        "Pixel 9 Pro"
+    );
+    assert_eq!(
+        fingerprint::resolve_profile(&profiles, "pixel_9_pro")
+            .unwrap()
+            .name,
+        "Pixel 9 Pro"
+    );
+    let err = fingerprint::resolve_profile(&profiles, "Nonexistent Phone 99").unwrap_err();
+    assert!(err.contains("Unknown profile"));
+    assert!(err.contains("Valid profiles"));
+    assert!(err.contains("Pixel 9 Pro"));
+
+    let id = fingerprint::build_identity(Some(&p), &json!({}), "Pixel Lab").unwrap();
+    assert_eq!(id.model.as_deref(), Some("Pixel 9 Pro"));
+    assert_eq!(id.brand.as_deref(), Some("google"));
+    assert_eq!(id.manufacturer.as_deref(), Some("Google"));
+    assert_eq!(id.device.as_deref(), Some("caiman"));
+    assert_eq!(id.fingerprint.as_deref(), Some(p.fingerprint.as_str()));
+    assert_eq!(id.iso_country.as_deref(), Some("us"));
+    assert_eq!(id.sim_operator_numeric.as_deref(), Some("310260"));
+    assert_eq!(id.sim_operator_alpha.as_deref(), Some("T-Mobile"));
+    assert_eq!(id.carrier_name.as_deref(), Some("T-Mobile"));
+    assert_eq!(id.mcc.as_deref(), Some("310"));
+    assert_eq!(id.mnc.as_deref(), Some("260"));
+    assert_eq!(id.timezone.as_deref(), Some("America/New_York"));
+    assert_eq!(id.locale.as_deref(), Some("en-US"));
+    // The bundled profile has a +90 phone with a US SIM; defaults keep it coherent (+1).
+    let phone = id.phone_number.clone().unwrap();
+    assert!(
+        phone.starts_with("+1") && phone.len() == 12,
+        "phone {phone}"
+    );
+    let imei = id.imei.clone().unwrap();
+    let imei2 = id.imei2.clone().unwrap();
+    assert!(luhn_imei_ok(&imei), "imei {imei}");
+    assert!(luhn_imei_ok(&imei2), "imei2 {imei2}");
+    assert_ne!(imei, imei2);
+    let meid = id.meid.clone().unwrap();
+    assert_eq!(meid.len(), 14);
+    assert!(meid.bytes().all(|b| b.is_ascii_hexdigit()));
+    let android_id = id.android_id.clone().unwrap();
+    assert_eq!(android_id.len(), 16);
+    assert!(android_id.bytes().all(|b| b.is_ascii_hexdigit()));
+    let wifi = id.wifi_mac.clone().unwrap();
+    let bt = id.bluetooth_mac.clone().unwrap();
+    assert_ne!(wifi, bt);
+    assert_ne!(wifi, "02:15:b2:00:00:00");
+    assert_eq!(id.bluetooth_name.as_deref(), Some("Pixel 9 Pro"));
+    assert_eq!(id.device_name.as_deref(), Some("Pixel 9 Pro"));
+    assert_eq!(id.serial.as_ref().unwrap().len(), 12);
+    assert_eq!(id.iccid.as_ref().unwrap().len(), 19);
+    let imsi = id.imsi.clone().unwrap();
+    assert!(
+        imsi.starts_with("310260") && imsi.len() == 15,
+        "imsi {imsi}"
+    );
+
+    // Values are seeded per AVD at creation and stay stable once stored.
+    let id2 = fingerprint::build_identity(Some(&p), &json!({}), "Pixel Lab").unwrap();
+    assert_ne!(id.imei, id2.imei);
+    assert_ne!(id.android_id, id2.android_id);
+    assert_ne!(id.wifi_mac, id2.wifi_mac);
+    assert_eq!(
+        id,
+        serde_json::from_str::<fingerprint::DeviceIdentity>(&serde_json::to_string(&id).unwrap())
+            .unwrap()
+    );
+}
+
+#[test]
+fn identity_overrides_coherence_validation_and_patch_script() {
+    let id = fingerprint::build_identity(
+        None,
+        &json!({
+            "locale": "vi_VN",
+            "imei": "356938035643809",
+            "wifi_mac": "02:11:22:33:44:55",
+            "bluetooth_mac": "02:11:22:33:44:66",
+            "android_id": "0123456789ABCDEF",
+            "latitude": 21.0278,
+            "longitude": 105.8342,
+            "carrier_name": "Viettel",
+            "device_name": "My Phone"
+        }),
+        "Lab Phone",
+    )
+    .unwrap();
+    assert_eq!(id.locale.as_deref(), Some("vi-VN"));
+    assert_eq!(id.iso_country.as_deref(), Some("vn"));
+    assert_eq!(id.timezone.as_deref(), Some("Asia/Ho_Chi_Minh"));
+    assert_eq!(id.carrier_name.as_deref(), Some("Viettel"));
+    assert_eq!(id.sim_operator_numeric.as_deref(), Some("45204"));
+    assert_eq!(id.mcc.as_deref(), Some("452"));
+    assert_eq!(id.mnc.as_deref(), Some("04"));
+    assert!(id.phone_number.as_deref().unwrap().starts_with("+84"));
+    assert_eq!(id.android_id.as_deref(), Some("0123456789abcdef"));
+    assert_eq!(id.wifi_mac.as_deref(), Some("02:11:22:33:44:55"));
+    assert_eq!(id.latitude, Some(21.0278));
+    assert_eq!(id.longitude, Some(105.8342));
+    assert_eq!(id.bluetooth_name.as_deref(), Some("Lab Phone"));
+    assert_eq!(id.device_name.as_deref(), Some("My Phone"));
+
+    let bad = |args: Value| fingerprint::build_identity(None, &args, "Bad").unwrap_err();
+    assert!(bad(json!({"imei": "12345"})).contains("Invalid imei"));
+    assert!(bad(json!({"wifi_mac": "not-a-mac"})).contains("Invalid wifi_mac"));
+    assert!(bad(json!({"latitude": 10.0})).contains("Both latitude and longitude"));
+    assert!(bad(json!({"timezone": "Bad Zone"})).contains("Invalid timezone"));
+    assert!(bad(json!({"locale": "english"})).contains("Invalid locale"));
+    assert!(bad(json!({"iso_country": "USA"})).contains("Invalid iso_country"));
+    assert!(bad(json!({"model": "Pixel\"; rm -rf /"})).contains("Invalid model"));
+
+    let profiles = fingerprint::list_profiles(&PathBuf::from("../profiles"));
+    let p = fingerprint::resolve_profile(&profiles, "Pixel 9 Pro").unwrap();
+    let full = fingerprint::build_identity(
+        Some(&p),
+        &json!({"latitude": -33.8688, "longitude": 151.2093}),
+        "Pixel Lab",
+    )
+    .unwrap();
+    let script = fingerprint::build_prop_patch_script(&full);
+    assert!(script.contains("ro.product.$p.model"));
+    for (part, file) in [
+        ("system", "/system/build.prop"),
+        ("product", "/product/etc/build.prop"),
+        ("vendor", "/vendor/build.prop"),
+        ("odm", "/vendor/odm/etc/build.prop"),
+        ("system_ext", "/system_ext/etc/build.prop"),
+    ] {
+        assert!(
+            script.contains(&format!("patch_part \"{file}\" \"{part}\"")),
+            "missing {part}"
+        );
+    }
+    assert!(script.contains(&p.fingerprint));
+    assert!(script.contains("ro.product.locale"));
+    assert!(script.contains("ro.carrier"));
+    assert!(script.contains("sync"));
+}
+
+#[actix_web::test]
+async fn mcp_exposes_identity_schema_new_tools_and_parameter_aliases() {
+    use actix_web::{test, web, App};
+    let _guard = api_test_lock().lock().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path().join("soalth");
+    fs::create_dir_all(&dir).unwrap();
+    fs::write(
+        dir.join("config.ini"),
+        "image.sysdir.1=system-images/android-37.0/google_apis/x86_64/\n",
+    )
+    .unwrap();
+    let dev = Device {
+        id: "alpha".into(),
+        display_name: "Alpha".into(),
+        avd_name: "soalth_alpha".into(),
+        profile: None,
+        fingerprint_profile: None,
+        api_level: 37,
+        status: "running".into(),
+        port: 5554,
+        root_enabled: false,
+        adb_enabled: true,
+        writable_system: false,
+        identity: fingerprint::DeviceIdentity {
+            imei: Some("356938035643809".into()),
+            ..Default::default()
+        },
+        created_at: "2026-12-28".into(),
+    };
+    let s = state(tmp.path());
+    s.device_store.insert(&dev).unwrap();
+    *api_server::API_TOKEN.lock().unwrap() = Some("ident-token".into());
+    let app = test::init_service(
+        App::new()
+            .app_data(web::Data::new(s))
+            .configure(api_server::configure_routes),
+    )
+    .await;
+
+    let rpc = |body: Value| {
+        test::TestRequest::post()
+            .uri("/mcp")
+            .insert_header(("Authorization", "Bearer ident-token"))
+            .set_json(body)
+            .to_request()
+    };
+
+    // tools/list exposes identity params + new tools + aliases.
+    let list_res: Value = test::call_and_read_body_json(
+        &app,
+        rpc(json!({"jsonrpc":"2.0","id":1,"method":"tools/list","params":{}})),
+    )
+    .await;
+    let tools = list_res["result"]["tools"].as_array().unwrap();
+    assert_eq!(tools.len(), 25);
+    let tool = |name: &str| tools.iter().find(|t| t["name"] == name).unwrap();
+    let props = &tool("create_device")["inputSchema"]["properties"];
+    for key in [
+        "imei",
+        "meid",
+        "phone_number",
+        "iccid",
+        "imsi",
+        "sim_operator_alpha",
+        "sim_operator_numeric",
+        "carrier_name",
+        "mcc",
+        "mnc",
+        "iso_country",
+        "android_id",
+        "wifi_mac",
+        "bluetooth_mac",
+        "serial",
+        "model",
+        "brand",
+        "manufacturer",
+        "device",
+        "fingerprint",
+        "timezone",
+        "locale",
+        "latitude",
+        "longitude",
+    ] {
+        assert!(props.get(key).is_some(), "create_device missing {key}");
+    }
+    assert!(tool("list_system_images").is_object());
+    assert!(tool("install_system_image").is_object());
+    assert!(tool("start_device")["inputSchema"]["properties"]["wait_until_ready"].is_object());
+    assert!(tool("get_logcat")["inputSchema"]["properties"]["clear"].is_object());
+    assert!(tool("get_logcat")["inputSchema"]["properties"]["grep"].is_object());
+    assert!(tool("adb_shell")["inputSchema"]["properties"]["command"].is_object());
+    assert!(tool("install_apk")["inputSchema"]["properties"]["path"].is_object());
+
+    // get_device surfaces persisted identity.
+    let get_res: Value = test::call_and_read_body_json(
+        &app,
+        rpc(json!({"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"get_device","arguments":{"id":"Alpha"}}})),
+    )
+    .await;
+    assert_eq!(get_res["result"]["isError"], false);
+    assert_eq!(
+        get_res["result"]["structuredContent"]["identity"]["imei"],
+        "356938035643809"
+    );
+    assert_eq!(
+        get_res["result"]["structuredContent"]["device"]["identity"]["imei"],
+        "356938035643809"
+    );
+
+    // Parameter aliases are accepted (not rejected as missing required arg).
+    let shell_res: Value = test::call_and_read_body_json(
+        &app,
+        rpc(json!({"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"adb_shell","arguments":{"id":"missing","command":"echo 1"}}})),
+    )
+    .await;
+    assert_eq!(shell_res["result"]["isError"], true);
+    let shell_err = shell_res["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(shell_err.contains("Device not found"), "{shell_err}");
+    let apk_res: Value = test::call_and_read_body_json(
+        &app,
+        rpc(json!({"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"install_apk","arguments":{"id":"missing","path":"/tmp/a.apk"}}})),
+    )
+    .await;
+    assert!(apk_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Device not found"));
+
+    // install_system_image validates package names before touching network.
+    let pkg_res: Value = test::call_and_read_body_json(
+        &app,
+        rpc(json!({"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"install_system_image","arguments":{"package":"bad;package"}}})),
+    )
+    .await;
+    assert_eq!(pkg_res["result"]["isError"], true);
+    assert!(pkg_res["result"]["content"][0]["text"]
+        .as_str()
+        .unwrap()
+        .contains("Invalid package"));
+
+    // Display-name profile resolution + valid-profile list on typo (before SDK check).
+    paths::ensure_default_profiles();
+    let typo: Value = test::call_and_read_body_json(
+        &app,
+        rpc(json!({"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"create_device","arguments":{"name":"Probe","profile":"Google Pixel 9 Pro Max","allow_create_when_devices_exist":true}}})),
+    )
+    .await;
+    assert_eq!(typo["result"]["isError"], true);
+    let typo_txt = typo["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(
+        typo_txt.contains("Unknown profile") && typo_txt.contains("Valid profiles"),
+        "{typo_txt}"
+    );
+
+    let ok_profile: Value = test::call_and_read_body_json(
+        &app,
+        rpc(json!({"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"create_device","arguments":{"name":"Probe","profile":"Google Pixel 9 Pro","allow_create_when_devices_exist":true}}})),
+    )
+    .await;
+    assert_eq!(ok_profile["result"]["isError"], true);
+    let ok_txt = ok_profile["result"]["content"][0]["text"].as_str().unwrap();
+    assert!(ok_txt.contains("Configure Android SDK first"), "{ok_txt}");
+
+    *api_server::API_TOKEN.lock().unwrap() = None;
 }

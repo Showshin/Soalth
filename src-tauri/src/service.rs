@@ -76,6 +76,36 @@ impl AppState {
     pub fn device(&self, id: &str) -> Res<Device> {
         self.device_store.get(id).ok_or("Device not found".into())
     }
+
+    /// Forgiving lookup for MCP/API callers that may pass display name (e.g. `"SoAlth"`),
+    /// AVD name (`"soalth_soalth"`), or mixed-case ID instead of canonical `id` (`"soalth"`).
+    pub fn resolve_device_id(&self, raw: &str) -> Option<String> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        if self.device_store.get(trimmed).is_some() {
+            return Some(trimmed.to_string());
+        }
+        let sanitized = avd_manager::sanitize_id(trimmed);
+        if !sanitized.is_empty() && self.device_store.get(&sanitized).is_some() {
+            return Some(sanitized);
+        }
+        let list = self.device_store.list().ok()?;
+        list.into_iter()
+            .find(|d| {
+                d.id.eq_ignore_ascii_case(trimmed)
+                    || d.display_name.eq_ignore_ascii_case(trimmed)
+                    || d.avd_name.eq_ignore_ascii_case(trimmed)
+            })
+            .map(|d| d.id)
+    }
+
+    fn clear_identity_state(&self, id: &str) {
+        if let Ok(mut st) = self.identity_state.lock() {
+            st.retain(|k, _| !k.starts_with(&format!("{id}:")));
+        }
+    }
     pub fn execute(&self, op: &str, id: &str, v: V) -> Res<V> {
         if self.emulator_store.is_shutting_down() {
             return Err("Soalth is shutting down".into());
@@ -158,6 +188,7 @@ impl AppState {
                 root_enabled: false,
                 adb_enabled: true,
                 writable_system: false,
+                identity: Default::default(),
                 created_at: chrono::Utc::now().to_rfc3339(),
             };
             s.insert(&d)?;
@@ -166,6 +197,20 @@ impl AppState {
         if op == "create" {
             self.emit_progress("", "create", "Validating configuration…", Some(15), name);
             let id = lib::available(s, name)?;
+            let profile_query = v["fingerprint_profile"]
+                .as_str()
+                .or_else(|| v["profile"].as_str())
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
+            let fp = if let Some(q) = profile_query {
+                Some(fingerprint::resolve_profile(
+                    &fingerprint::list_profiles(&paths::profiles_dir()),
+                    q,
+                )?)
+            } else {
+                None
+            };
+            let identity = fingerprint::build_identity(fp.as_ref(), &v, name)?;
             let sdk = self.sdk()?;
             sdk::check_sdk_tools(&sdk)?;
             let abi = v["abi"].as_str().unwrap_or(&cfg.default_abi);
@@ -173,16 +218,6 @@ impl AppState {
             if !part(abi) || !part(tag) {
                 return Err("Invalid ABI or tag".into());
             }
-            let fp = if let Some(n) = v["fingerprint_profile"].as_str() {
-                Some(
-                    fingerprint::list_profiles(&paths::profiles_dir())
-                        .into_iter()
-                        .find(|p| p.name == n)
-                        .ok_or("Unknown profile")?,
-                )
-            } else {
-                None
-            };
             if !v["api_level"].is_null()
                 && !v["api_level"]
                     .as_u64()
@@ -194,17 +229,22 @@ impl AppState {
                 .as_str()
                 .map(str::trim)
                 .filter(|s| !s.is_empty());
-            let level = fp
-                .as_ref()
-                .and_then(fingerprint::api_level)
-                .or_else(|| {
-                    api_id_opt.and_then(|raw| {
-                        crate::downloader::parse_api_segment(&format!("android-{raw}"))
-                            .map(|(major, _)| major)
-                    })
+            let level = api_id_opt
+                .and_then(|raw| {
+                    crate::downloader::parse_api_segment(&format!("android-{raw}"))
+                        .map(|(major, _)| major)
                 })
                 .or_else(|| v["api_level"].as_u64()?.try_into().ok())
+                .or_else(|| fp.as_ref().and_then(fingerprint::api_level))
                 .unwrap_or(cfg.default_api_level);
+            if !avd_manager::system_image_available(&sdk, level, api_id_opt, tag, abi) {
+                let pkg_api = api_id_opt
+                    .map(String::from)
+                    .unwrap_or_else(|| level.to_string());
+                return Err(format!(
+                    "System image not installed: system-images;android-{pkg_api};{tag};{abi}. Call list_system_images then install_system_image(package=\"system-images;android-{pkg_api};{tag};{abi}\") first."
+                ));
+            }
             let hw_opts = HardwareOptions {
                 ram_mb: v["ram_mb"].as_u64().and_then(|n| u32::try_from(n).ok()),
                 cpu_cores: v["cpu_cores"].as_u64().and_then(|n| u8::try_from(n).ok()),
@@ -214,6 +254,8 @@ impl AppState {
             let api_label = api_id_opt
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| level.to_string());
+            let hw_device_name = fp.as_ref().map(|p| avd_manager::sanitize_id(&p.name));
+            let hw_manufacturer = fp.as_ref().map(|p| p.manufacturer.clone());
             self.emit_progress(
                 &id,
                 "create",
@@ -221,7 +263,7 @@ impl AppState {
                 Some(45),
                 &format!("API {api_label} · {abi}"),
             );
-            let d = avd_manager::create_avd(
+            let mut d = avd_manager::create_avd(
                 &sdk,
                 &id,
                 name,
@@ -235,8 +277,11 @@ impl AppState {
                 fp.as_ref().map(|p| p.dpi),
                 v["hardware_keyboard"].as_bool().unwrap_or(true),
                 &hw_opts,
+                hw_device_name.as_deref(),
+                hw_manufacturer.as_deref(),
                 &s.devices_dir,
             )?;
+            d.identity = identity;
             self.emit_progress(&id, "create", "Registering device…", Some(90), name);
             s.insert(&d)?;
             return Ok(json!(d));
@@ -317,7 +362,9 @@ impl AppState {
                 let cold_boot = v["cold_boot"].as_bool().unwrap_or(false);
                 let headless = v["headless"].as_bool().unwrap_or(cfg.default_headless);
                 let restart = v["restart"].as_bool().unwrap_or(false);
-                let writable_system = v["writable_system"].as_bool().unwrap_or(false);
+                let writable_system =
+                    v["writable_system"].as_bool().unwrap_or(false) || d.identity.has_build_props();
+                self.clear_identity_state(id);
                 if d.port != 0 {
                     let child_alive = self
                         .emulator_store
@@ -520,6 +567,7 @@ impl AppState {
                 self.emit_progress(id, "stop", "Releasing locks & state…", Some(90), "");
                 d.reset();
                 s.update(&d)?;
+                self.clear_identity_state(id);
                 Ok(json!({"status":"stopped"}))
             }
             "proxy" => {
@@ -693,6 +741,7 @@ impl AppState {
                         root_enabled: false,
                         adb_enabled: true,
                         writable_system: false,
+                        identity: Default::default(),
                         created_at: chrono::Utc::now().to_rfc3339(),
                     };
                     if self.device_store.insert(&d).is_ok() {
@@ -1107,33 +1156,43 @@ impl AppState {
                 s.update(&d)?;
                 s.event(&format!("{} • {}", d.id, d.status));
                 if d.status == "running" {
-                    // Run post-boot proxy & fingerprint setup asynchronously so it doesn't stall
+                    // Run post-boot proxy & identity setup asynchronously so it doesn't stall
                     // status updates for other running/booting devices.
                     let sdk_bg = sdk.clone();
                     let dev_bg = d.clone();
                     let proxy_bg = self.proxy_store.get(&d.id);
                     let store_bg = self.device_store.clone();
-                    std::thread::spawn(move || {
-                        if let Some(pc) = proxy_bg {
-                            if let Err(e) = apply_proxy(&sdk_bg, &dev_bg, &pc) {
-                                store_bg.event(&e);
-                            }
-                        }
-                        if let Some(n) = &dev_bg.fingerprint_profile {
-                            if let Some(fp) = fingerprint::list_profiles(&paths::profiles_dir())
-                                .iter()
-                                .find(|p| &p.name == n)
-                            {
-                                if let Err(e) = fingerprint::apply_to_device(
-                                    &sdk_bg,
-                                    &format!("emulator-{}", dev_bg.port),
-                                    fp,
-                                ) {
+                    let identity_bg = self.identity_state.clone();
+                    let has_identity =
+                        !dev_bg.identity.is_empty() || dev_bg.fingerprint_profile.is_some();
+                    if proxy_bg.is_some() || has_identity {
+                        std::thread::spawn(move || {
+                            if let Some(pc) = proxy_bg {
+                                if let Err(e) = apply_proxy(&sdk_bg, &dev_bg, &pc) {
                                     store_bg.event(&e);
                                 }
                             }
-                        }
-                    });
+                            if has_identity {
+                                // A fresh running transition (e.g. guest reboot) should re-apply
+                                // volatile runtime identity (MAC/GPS/mock provider) even if a
+                                // previous boot session already completed provisioning.
+                                if let Ok(mut st) = identity_bg.lock() {
+                                    let key = format!("{}:{}", dev_bg.id, dev_bg.port);
+                                    if st.get(&key).is_some_and(|s| {
+                                        s.starts_with("done:") || s.starts_with("error:")
+                                    }) {
+                                        st.remove(&key);
+                                    }
+                                }
+                                let _ = run_identity_provision(
+                                    &store_bg,
+                                    &identity_bg,
+                                    &sdk_bg,
+                                    &dev_bg,
+                                );
+                            }
+                        });
+                    }
                 }
             }
         }
@@ -1152,6 +1211,64 @@ impl AppState {
         })
     }
 }
+/// Provision the persisted identity once per boot session. Safe to call from both the monitor
+/// background thread and MCP `wait_until_ready` (the map entry prevents duplicate work).
+pub fn run_identity_provision(
+    device_store: &Arc<crate::device::DeviceStore>,
+    identity_state: &Arc<std::sync::Mutex<std::collections::HashMap<String, String>>>,
+    sdk: &std::path::Path,
+    dev: &Device,
+) -> String {
+    let key = format!("{}:{}", dev.id, dev.port);
+    {
+        let Ok(mut st) = identity_state.lock() else {
+            return "error: identity state lock poisoned".into();
+        };
+        if let Some(existing) = st.get(&key) {
+            if existing.starts_with("done:") || existing.starts_with("error:") {
+                return existing.clone();
+            }
+            return "running".into();
+        }
+        st.insert(key.clone(), "running".into());
+    }
+    let serial = format!("emulator-{}", dev.port);
+    let store_c = device_store.clone();
+    let id_c = dev.id.clone();
+    let port_c = dev.port;
+    let active = move || {
+        store_c
+            .get(&id_c)
+            .is_some_and(|d| d.port == port_c && d.status != "stopped")
+    };
+    let result = if !dev.identity.is_empty() {
+        fingerprint::provision_identity(sdk, &serial, &dev.identity, &active)
+    } else if let Some(n) = &dev.fingerprint_profile {
+        // Legacy devices created before first-class identity: preserve previous behavior.
+        fingerprint::list_profiles(&paths::profiles_dir())
+            .iter()
+            .find(|p| &p.name == n)
+            .ok_or_else(|| format!("Profile not found: {n}"))
+            .and_then(|fp| fingerprint::apply_to_device(sdk, &serial, fp))
+    } else {
+        Ok("No identity configured".into())
+    };
+    let entry = match result {
+        Ok(summary) => {
+            device_store.event(&format!("{} • identity provisioned: {}", dev.id, summary));
+            format!("done: {summary}")
+        }
+        Err(e) => {
+            device_store.event(&format!("{} • identity provisioning failed: {}", dev.id, e));
+            format!("error: {e}")
+        }
+    };
+    if let Ok(mut st) = identity_state.lock() {
+        st.insert(key, entry.clone());
+    }
+    entry
+}
+
 fn apply_proxy(sdk: &std::path::Path, d: &Device, p: &ProxyConfig) -> Res<()> {
     if p.enabled && (!part(&p.host) || p.port == 0) {
         return Err("Invalid proxy".into());

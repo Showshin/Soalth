@@ -2,6 +2,14 @@
 
 All notable changes to **Soalth** are documented in this file.
 
+## [1.2.1] — 2026-12-28
+
+### Highlights
+- **First-Class Identity & Profile Application in MCP `create_device`**: Added `imei`, `imei2`, `meid`, `phone_number`, `iccid`, `imsi`, `sim_operator_alpha`, `sim_operator_numeric`, `carrier_name`, `mcc`, `mnc`, `iso_country`, `android_id`, `wifi_mac`, `bluetooth_mac`, `bluetooth_name`, `serial`, `model`, `brand`, `manufacturer`, `device`, `fingerprint`, `timezone`, `locale`, `latitude`, and `longitude` parameters. Values are seeded once per AVD, persisted in the library, and surfaced by `get_device`. Display names (`Pixel 9 Pro`) and brand-prefixed names (`Google Pixel 9 Pro`) resolve automatically; unknown profiles return the full valid list.
+- **Automatic Profile, Build Fingerprint & SIM Provisioning**: Selecting a profile now sets `hw.device.name`/manufacturer and the persisted `fingerprint_profile`; on first boot Soalth enables writable-system overlay, patches partition `build.prop` files (model/brand/manufacturer/device/name/fingerprint/release/carrier/locale), updates `content://telephony/siminfo` (number, carrier, ICCID, IMSI, MCC/MNC, ISO country), seeds Android ID/Wi-Fi MAC/Bluetooth MAC/serial/IMEI, sets non-empty device/Bluetooth names and `persist.sys.locale`/`system_locales`, and applies initial GPS (mock `gps` provider + `geo fix`) so `dumpsys location` has a real last location. Defaults stay coherent with the profile/locale country (e.g. US carrier + `America/New_York` + `en-US`).
+- **MCP Tooling Fixes & Additions**: Fixed `ui_tree` on API 34+ by dumping to a temp file and returning raw `uiautomator` diagnostics when parsing/dumping fails. Added `list_system_images` and `install_system_image` (8-thread native downloader, headless fallback), `wait_until_ready` + `timeout_secs` on `start_device`, `clear` and `|` alternation filtering on `get_logcat`, and alias support for `adb_shell` (`cmd`/`command`) and `install_apk` (`apk_path`/`path`) with explicit descriptions.
+- **Identity State Persistence**: `set_device_identity` and `set_device_extras` now update the persisted device identity, and `apply_profile` accepts display names and re-applies runtime identity.
+
 ## [1.2.0] — 2026-12-28
 
 ### Highlights
