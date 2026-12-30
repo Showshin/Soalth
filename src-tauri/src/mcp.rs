@@ -1577,20 +1577,32 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
             let id = require_str(args, "id")?;
             let x = require_u64(args, "x")?;
             let y = require_u64(args, "y")?;
-            let (port, _) = running_device(state, id)?;
+            let resolved_id = resolve_device_or_err(state, id)?;
+            let (port, _) = running_device(state, &resolved_id)?;
             let sdk_path = sdk_path_of(state)?;
-            command(&sdk_path, port, &["shell", &format!("input tap {x} {y}")])?;
+            crate::display_stream::send_fast_input(
+                &sdk_path,
+                &resolved_id,
+                port,
+                &format!("tap {x} {y}"),
+            )?;
             Ok(tool_text(format!("Tapped ({x}, {y}) on {id}")))
         }
         "tap_text" => {
             let id = require_str(args, "id")?;
             let text = require_str(args, "text")?;
-            let (port, serial) = running_device(state, id)?;
+            let resolved_id = resolve_device_or_err(state, id)?;
+            let (port, serial) = running_device(state, &resolved_id)?;
             let sdk_path = sdk_path_of(state)?;
             let xml = dump_ui_tree(&sdk_path, &serial)?;
             let node = find_node_by_text(&parse_ui_nodes(&xml), text)?;
             let (x, y) = node.center();
-            command(&sdk_path, port, &["shell", &format!("input tap {x} {y}")])?;
+            crate::display_stream::send_fast_input(
+                &sdk_path,
+                &resolved_id,
+                port,
+                &format!("tap {x} {y}"),
+            )?;
             Ok(tool_json(&json!({
                 "tapped": true,
                 "id": id,
@@ -1608,12 +1620,18 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                 .or_else(|| args.get("resourceId").and_then(Value::as_str))
                 .filter(|s| !s.trim().is_empty())
                 .ok_or("Missing required string argument: resource_id (alias: resourceId)")?;
-            let (port, serial) = running_device(state, id)?;
+            let resolved_id = resolve_device_or_err(state, id)?;
+            let (port, serial) = running_device(state, &resolved_id)?;
             let sdk_path = sdk_path_of(state)?;
             let xml = dump_ui_tree(&sdk_path, &serial)?;
             let node = find_node_by_resource_id(&parse_ui_nodes(&xml), rid.trim())?;
             let (x, y) = node.center();
-            command(&sdk_path, port, &["shell", &format!("input tap {x} {y}")])?;
+            crate::display_stream::send_fast_input(
+                &sdk_path,
+                &resolved_id,
+                port,
+                &format!("tap {x} {y}"),
+            )?;
             Ok(tool_json(&json!({
                 "tapped": true,
                 "id": id,
@@ -1674,12 +1692,14 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
                 .and_then(Value::as_u64)
                 .unwrap_or(300)
                 .clamp(50, 5000);
-            let (port, _) = running_device(state, id)?;
+            let resolved_id = resolve_device_or_err(state, id)?;
+            let (port, _) = running_device(state, &resolved_id)?;
             let sdk_path = sdk_path_of(state)?;
-            command(
+            crate::display_stream::send_fast_input(
                 &sdk_path,
+                &resolved_id,
                 port,
-                &["shell", &format!("input swipe {x1} {y1} {x2} {y2} {dur}")],
+                &format!("swipe {x1} {y1} {x2} {y2} {dur}"),
             )?;
             Ok(tool_text(format!(
                 "Swiped ({x1},{y1}) -> ({x2},{y2}) over {dur}ms on {id}"
@@ -1708,25 +1728,23 @@ fn execute_tool_inner(state: &AppState, name: &str, args: &Value) -> Result<Valu
         "input_text" => {
             let id = require_str(args, "id")?;
             let text = require_str(args, "text")?;
-            let encoded = format_adb_input_text(text)?;
-            let (port, _) = running_device(state, id)?;
+            let resolved_id = resolve_device_or_err(state, id)?;
+            let (port, _) = running_device(state, &resolved_id)?;
             let sdk_path = sdk_path_of(state)?;
-            command(
-                &sdk_path,
-                port,
-                &["shell", &format!("input text {encoded}")],
-            )?;
+            crate::display_stream::send_fast_text(&sdk_path, &resolved_id, port, text)?;
             Ok(tool_text(format!("Typed text into {id}")))
         }
         "press_key" => {
             let id = require_str(args, "id")?;
             let key = normalize_keyevent(require_str(args, "key")?)?;
-            let (port, _) = running_device(state, id)?;
+            let resolved_id = resolve_device_or_err(state, id)?;
+            let (port, _) = running_device(state, &resolved_id)?;
             let sdk_path = sdk_path_of(state)?;
-            command(
+            crate::display_stream::send_fast_input(
                 &sdk_path,
+                &resolved_id,
                 port,
-                &["shell", &format!("input keyevent {key}")],
+                &format!("keyevent {key}"),
             )?;
             Ok(tool_text(format!("Sent keyevent {key} to {id}")))
         }

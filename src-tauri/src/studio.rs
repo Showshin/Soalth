@@ -316,10 +316,12 @@ pub fn open_display_window_for(
     clamp_popup_window_to_screen(app, &win, open_displays, false);
     let _ = win.set_focus();
 
-    // Guard for 1.5s after spawn against delayed Windows DPI / DWM placement shifts.
+    // Guard for 1.5s after spawn against delayed Windows DPI / DWM placement shifts
+    // while preventing re-entrant Moved/Resized storms from set_size/set_position.
     let created_at = std::time::Instant::now();
     let app_guard = app.clone();
     let win_guard = win.clone();
+    let clamping = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
     win.on_window_event(move |ev| {
         if created_at.elapsed() > std::time::Duration::from_millis(1500) {
             return;
@@ -330,7 +332,11 @@ pub fn open_display_window_for(
                 | tauri::WindowEvent::Resized(_)
                 | tauri::WindowEvent::ScaleFactorChanged { .. }
         ) {
+            if clamping.swap(true, Ordering::SeqCst) {
+                return;
+            }
             clamp_popup_window_to_screen(&app_guard, &win_guard, open_displays, false);
+            clamping.store(false, Ordering::SeqCst);
         }
     });
     Ok(())
@@ -387,9 +393,19 @@ pub async fn upgrade(app: tauri::AppHandle, install: bool) -> Res<String> {
 #[tauri::command]
 pub async fn studio(state: State<'_>, op: String, id: String, v: V) -> Res<V> {
     let state = state.inner().clone();
-    tauri::async_runtime::spawn_blocking(move || run(&state, &op, &id, v))
-        .await
-        .map_err(error)?
+    let res = tauri::async_runtime::spawn_blocking(move || {
+        let out = run(&state, &op, &id, v);
+        if let Err(ref e) = out {
+            let lower = e.to_ascii_lowercase();
+            if lower.contains("not found") || lower.contains("offline") {
+                state.emulator_store.wake_monitor();
+            }
+        }
+        out
+    })
+    .await
+    .map_err(error)?;
+    res
 }
 fn run(s: &std::sync::Arc<AppState>, op: &str, id: &str, v: V) -> Res<V> {
     let store = &s.device_store;
@@ -667,22 +683,15 @@ fn run(s: &std::sync::Arc<AppState>, op: &str, id: &str, v: V) -> Res<V> {
             if let Ok((cpu, ram, total)) = crate::display_stream::read_fast_stats(&d.id, d.port) {
                 return Ok(json!({ "cpu": cpu, "ram": ram, "total": total }));
             }
-            let cpu = command(
+            // Fallback via adb CLI using /proc/stat + /proc/meminfo (never `dumpsys cpuinfo`,
+            // which stalls Android's system_server and can trigger "System UI isn't responding").
+            let raw = command(
                 &sdk,
                 d.port,
-                &["shell", "dumpsys cpuinfo | grep TOTAL | tail -1"],
+                &["shell", "head -n 1 /proc/stat; echo ---; cat /proc/meminfo"],
             )?;
-            let mem = command(&sdk, d.port, &["shell", "cat /proc/meminfo"])?;
-            let kb = |key: &str| {
-                mem.lines()
-                    .find(|l| l.starts_with(key))
-                    .and_then(|l| l.split_whitespace().nth(1)?.parse::<u64>().ok())
-                    .unwrap_or(0)
-            };
-            let total = kb("MemTotal:");
-            Ok(
-                json!({"cpu":cpu.split('%').next().unwrap_or("").trim().parse::<f64>().ok(),"ram":total.saturating_sub(kb("MemAvailable:"))/1024,"total":total/1024}),
-            )
+            let (cpu, ram, total) = crate::display_stream::parse_proc_stats(&d.id, &raw)?;
+            Ok(json!({ "cpu": cpu, "ram": ram, "total": total }))
         }
         "log" => Ok(json!(command(
             &sdk,

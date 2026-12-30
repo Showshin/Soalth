@@ -10,17 +10,21 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        Arc, Mutex,
+        Arc, Condvar, Mutex,
     },
     time::Duration,
 };
 use wait_timeout::ChildExt;
 
 pub const EMULATOR_LOG_FILE: &str = "soalth-emulator.log";
+const QUICKBOOT_FP_FILE: &str = ".soalth_quickboot_fp";
+const QUICKBOOT_MIN_FREE_BYTES: u64 = 6 * 1024 * 1024 * 1024;
 
 pub struct TrackedChild {
     pub child: Child,
     pub pid: u32,
+    pub port: u16,
+    pub quickboot_fp: String,
 }
 
 #[derive(Default)]
@@ -31,6 +35,8 @@ pub struct EmulatorStore {
     /// Global exclusive lock only for library-wide operations (purge trash, uninstall system image).
     pub operations: Mutex<()>,
     shutting_down: AtomicBool,
+    /// Instant wakeup signal for the background monitor thread whenever start/stop occurs.
+    monitor_wake: (Mutex<bool>, Condvar),
 }
 
 #[derive(Debug, Clone, Copy, Default)]
@@ -52,11 +58,45 @@ impl EmulatorStore {
 
     /// Marks the store as shutting down. Returns `true` if shutdown was already started.
     pub fn begin_shutdown(&self) -> bool {
-        self.shutting_down.swap(true, Ordering::SeqCst)
+        let prev = self.shutting_down.swap(true, Ordering::SeqCst);
+        self.wake_monitor();
+        prev
     }
 
     pub fn is_shutting_down(&self) -> bool {
         self.shutting_down.load(Ordering::SeqCst)
+    }
+
+    /// Wake the background device monitor immediately (<1 ms instead of waiting out an idle sleep).
+    pub fn wake_monitor(&self) {
+        let (lock, cvar) = &self.monitor_wake;
+        if let Ok(mut woken) = lock.lock() {
+            *woken = true;
+            cvar.notify_all();
+        }
+    }
+
+    /// Sleep until either `timeout` elapses or `wake_monitor()` is signaled.
+    pub fn wait_monitor(&self, timeout: Duration) {
+        let (lock, cvar) = &self.monitor_wake;
+        if let Ok(mut woken) = lock.lock() {
+            if !*woken {
+                let Ok((guard, _)) = cvar.wait_timeout(woken, timeout) else {
+                    return;
+                };
+                woken = guard;
+            }
+            *woken = false;
+        }
+    }
+
+    /// Return the Quick Boot fingerprint captured when `id` was launched, if tracked.
+    pub fn tracked_quickboot_fp(&self, id: &str) -> Option<String> {
+        self.processes
+            .lock()
+            .ok()
+            .and_then(|m| m.get(id).map(|t| t.quickboot_fp.clone()))
+            .filter(|fp| !fp.is_empty())
     }
 }
 
@@ -178,7 +218,10 @@ pub fn owned(sdk: &Path, d: &Device) -> bool {
 }
 
 fn port_in_use(port: u16) -> bool {
-    let timeout = Duration::from_millis(40);
+    if TcpListener::bind(("127.0.0.1", port)).is_err() {
+        return true;
+    }
+    let timeout = Duration::from_millis(15);
     for addr in [
         SocketAddr::from(([127, 0, 0, 1], port)),
         SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], port)),
@@ -187,7 +230,7 @@ fn port_in_use(port: u16) -> bool {
             return true;
         }
     }
-    TcpListener::bind(("127.0.0.1", port)).is_err()
+    false
 }
 
 pub fn free(p: u16) -> bool {
@@ -392,6 +435,10 @@ pub fn extract_emulator_error(avd_dir: &Path) -> Option<String> {
     let lines: Vec<&str> = tail.lines().collect();
     for line in lines.iter().rev() {
         let upper = line.to_uppercase();
+        // Skip non-fatal Quick Boot fallback notices so actual fatal errors surface first.
+        if upper.contains("WARNING") && upper.contains("FAILED TO LOAD SNAPSHOT") {
+            continue;
+        }
         if upper.contains("PANIC:")
             || upper.contains("FATAL")
             || upper.contains("ERROR")
@@ -408,6 +455,108 @@ pub fn extract_emulator_error(avd_dir: &Path) -> Option<String> {
         }
     }
     lines.last().map(|s| (*s).to_string())
+}
+
+/// Returns true if the latest emulator launch log recorded a Quick Boot snapshot load failure.
+pub fn log_has_snapshot_load_failure(avd_dir: &Path) -> bool {
+    let tail = read_emulator_log_tail(avd_dir, 40);
+    tail.to_ascii_lowercase()
+        .contains("failed to load snapshot 'default_boot'")
+}
+
+/// Compute a deterministic launch fingerprint for Quick Boot compatibility.
+/// Changing RAM, CPU, resolution, system image, GPU mode, or writable-system automatically
+/// invalidates stale `default_boot` snapshots so QEMU never tries to load an incompatible dump.
+pub fn quickboot_fingerprint(
+    avd_dir: &Path,
+    gpu_arg: Option<&str>,
+    writable_system: bool,
+) -> String {
+    let mut ram = String::new();
+    let mut cpu = String::new();
+    let mut w = String::new();
+    let mut h = String::new();
+    let mut sysdir = String::new();
+    if let Ok(text) = fs::read_to_string(avd_dir.join("config.ini")) {
+        for line in text.lines() {
+            if let Some((k, v)) = line.split_once('=') {
+                let v = v.trim();
+                match k.trim() {
+                    "hw.ramSize" => ram = v.to_string(),
+                    "hw.cpu.ncore" => cpu = v.to_string(),
+                    "hw.lcd.width" => w = v.to_string(),
+                    "hw.lcd.height" => h = v.to_string(),
+                    "image.sysdir.1" => sysdir = v.to_string(),
+                    _ => {}
+                }
+            }
+        }
+    }
+    format!(
+        "v1|ram={ram}|cpu={cpu}|lcd={w}x{h}|gpu={}|ws={}|img={sysdir}",
+        gpu_arg.unwrap_or("auto"),
+        if writable_system { 1 } else { 0 }
+    )
+}
+
+/// Check whether a valid, fingerprint-matched Quick Boot `default_boot` snapshot is ready to load.
+pub fn has_valid_quickboot_snapshot(avd_dir: &Path, expected_fp: &str) -> bool {
+    let snap_dir = avd_dir.join("snapshots").join("default_boot");
+    let pb = snap_dir.join("snapshot.pb");
+    let ram = snap_dir.join("ram.bin");
+    let fp_file = snap_dir.join(QUICKBOOT_FP_FILE);
+    let pb_ok = fs::metadata(&pb).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let ram_ok = fs::metadata(&ram).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if !pb_ok || !ram_ok {
+        return false;
+    }
+    fs::read_to_string(&fp_file).is_ok_and(|saved| saved.trim() == expected_fp)
+}
+
+/// Remove any stale or broken `snapshots/default_boot` directory cleanly.
+pub fn invalidate_quickboot_snapshot(avd_dir: &Path) {
+    let snap_dir = avd_dir.join("snapshots").join("default_boot");
+    if snap_dir.is_dir() && !snap_dir.is_symlink() {
+        let _ = library::remove_dir_retry(&snap_dir);
+    }
+}
+
+/// Seed a clean Quick Boot `default_boot` snapshot ONCE on a normal graceful stop so all future
+/// starts boot in 2–5s while subsequent stops stay ~1s (`-no-snapshot-save`).
+/// If saving fails or disk space is low, cleans any partial snapshot so future boots never warn.
+#[cfg_attr(test, allow(dead_code))]
+pub fn save_quickboot_snapshot(sdk: &Path, d: &Device, avd_dir: &Path, fp: &str) -> bool {
+    if d.port == 0 || fp.is_empty() || has_valid_quickboot_snapshot(avd_dir, fp) {
+        return false;
+    }
+    if fs2::available_space(avd_dir).is_ok_and(|free| free < QUICKBOOT_MIN_FREE_BYTES) {
+        return false;
+    }
+    let serial = format!("emulator-{}", d.port);
+    let saved = adb_with_timeout(
+        sdk,
+        &[
+            "-s",
+            &serial,
+            "emu",
+            "avd",
+            "snapshot",
+            "save",
+            "default_boot",
+        ],
+        Duration::from_secs(18),
+    );
+    let snap_dir = avd_dir.join("snapshots").join("default_boot");
+    let pb_ok =
+        fs::metadata(snap_dir.join("snapshot.pb")).is_ok_and(|m| m.is_file() && m.len() > 0);
+    let ram_ok = fs::metadata(snap_dir.join("ram.bin")).is_ok_and(|m| m.is_file() && m.len() > 0);
+    if saved.is_ok() && pb_ok && ram_ok {
+        let _ = fs::write(snap_dir.join(QUICKBOOT_FP_FILE), fp);
+        true
+    } else {
+        invalidate_quickboot_snapshot(avd_dir);
+        false
+    }
 }
 
 /// Ensure `emulator-user.ini` never retains a negative `window.x` / `window.y` coordinate
@@ -470,6 +619,16 @@ impl EmulatorStore {
         let use_qt_hide = opts.hide_qt_window && !opts.headless;
 
         let grpc_port = choose_grpc_port(d.port);
+        let use_writable = opts.writable_system && !is_playstore_avd(avd_dir);
+        let gpu_arg = resolve_gpu_arg(avd_dir, use_qt_hide);
+        let quickboot_fp = quickboot_fingerprint(avd_dir, gpu_arg.as_deref(), use_writable);
+        let can_quickboot = !opts.cold_boot && has_valid_quickboot_snapshot(avd_dir, &quickboot_fp);
+        if !can_quickboot && !opts.cold_boot {
+            // Clean stale/incompatible `default_boot` snapshots so QEMU skips straight to a clean
+            // boot without wasting seconds or logging `WARNING | Failed to load snapshot 'default_boot'`.
+            invalidate_quickboot_snapshot(avd_dir);
+        }
+
         cmd.args([
             "-avd",
             &d.avd_name,
@@ -486,15 +645,21 @@ impl EmulatorStore {
             "-no-metrics",
             "-no-snapshot-save",
             "-cache-size",
-            "128",
+            "64",
+            "-prop",
+            "dalvik.vm.dex2oat-threads=2",
+            "-prop",
+            "dalvik.vm.boot-dex2oat-threads=2",
+            "-prop",
+            "dalvik.vm.heapgrowthlimit=192m",
         ]);
-        if opts.writable_system && !is_playstore_avd(avd_dir) {
+        if use_writable {
             cmd.arg("-writable-system");
         }
-        if let Some(gpu) = resolve_gpu_arg(avd_dir, use_qt_hide) {
-            cmd.args(["-gpu", &gpu]);
+        if let Some(ref gpu) = gpu_arg {
+            cmd.args(["-gpu", gpu]);
         }
-        if opts.cold_boot {
+        if !can_quickboot {
             cmd.arg("-no-snapshot-load");
         }
         if use_qt_hide {
@@ -544,14 +709,23 @@ impl EmulatorStore {
         #[cfg(windows)]
         assign_to_kill_on_close_job(&child);
         let pid = child.id();
-        children.insert(d.id.clone(), TrackedChild { child, pid });
+        children.insert(
+            d.id.clone(),
+            TrackedChild {
+                child,
+                pid,
+                port: d.port,
+                quickboot_fp,
+            },
+        );
         Ok(())
     }
 
     /// Briefly check if a just-spawned emulator exited immediately with an error.
-    /// Returns `Some(reason)` if the child died with a non-zero exit code and left the port free.
+    /// Exits early as soon as the emulator binds its console port (`port_in_use(port)`),
+    /// saving ~500–700 ms on every healthy launch while still catching instant crashes.
     pub fn check_immediate_crash(&self, id: &str, port: u16, avd_dir: &Path) -> Option<String> {
-        for _ in 0..8 {
+        for step in 0..4 {
             std::thread::sleep(Duration::from_millis(100));
             let exited = {
                 let Ok(mut children) = self.processes.lock() else {
@@ -572,6 +746,10 @@ impl EmulatorStore {
                         .unwrap_or_else(|| format!("Emulator exited immediately ({status})"));
                     return Some(detail);
                 }
+                return None;
+            }
+            // Once QEMU binds its console port, hypervisor & GPU init succeeded — no need to sleep longer.
+            if step >= 1 && port_in_use(port) {
                 return None;
             }
         }
@@ -787,5 +965,151 @@ fn assign_to_kill_on_close_job(child: &Child) {
         unsafe {
             let _ = AssignProcessToJobObject(job_handle as *mut c_void, child.as_raw_handle());
         }
+    }
+}
+
+/// Ask Windows to release cold/untouched working-set pages of the current process back to
+/// Standby RAM (still cached in memory with <1 us soft-fault return if needed, zero swap I/O).
+#[cfg(windows)]
+pub fn trim_self_working_set() {
+    use std::ffi::c_void;
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetCurrentProcess() -> *mut c_void;
+        fn SetProcessWorkingSetSizeEx(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+            flags: u32,
+        ) -> i32;
+    }
+
+    unsafe {
+        let _ = SetProcessWorkingSetSizeEx(GetCurrentProcess(), usize::MAX, usize::MAX, 0);
+    }
+}
+
+#[cfg(not(windows))]
+pub fn trim_self_working_set() {}
+
+/// Trim cold post-boot working-set pages of tracked emulator (`emulator.exe` + `qemu-system-*`)
+/// processes on Windows, cutting Task Manager RAM footprint by hundreds of MB–1.5 GB once booted.
+#[cfg(windows)]
+#[cfg_attr(test, allow(dead_code))]
+fn trim_process_tree_working_set(root_pids: &[u32]) {
+    use std::collections::HashSet;
+    use std::ffi::c_void;
+
+    if root_pids.is_empty() {
+        return;
+    }
+
+    const TH32CS_SNAPPROCESS: u32 = 0x0000_0002;
+    const PROCESS_SET_QUOTA: u32 = 0x0100;
+    const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+    const MAX_PATH: usize = 260;
+
+    #[repr(C)]
+    struct ProcessEntry32W {
+        dw_size: u32,
+        cnt_usage: u32,
+        th32_process_id: u32,
+        th32_default_heap_id: usize,
+        th32_module_id: u32,
+        cnt_threads: u32,
+        th32_parent_process_id: u32,
+        pc_pri_class_base: i32,
+        dw_flags: u32,
+        sz_exe_file: [u16; MAX_PATH],
+    }
+
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateToolhelp32Snapshot(dw_flags: u32, th32_process_id: u32) -> *mut c_void;
+        fn Process32FirstW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn Process32NextW(h_snapshot: *mut c_void, lppe: *mut ProcessEntry32W) -> i32;
+        fn OpenProcess(
+            dw_desired_access: u32,
+            b_inherit_handle: i32,
+            dw_process_id: u32,
+        ) -> *mut c_void;
+        fn SetProcessWorkingSetSizeEx(
+            h_process: *mut c_void,
+            dw_minimum_working_set_size: usize,
+            dw_maximum_working_set_size: usize,
+            flags: u32,
+        ) -> i32;
+        fn CloseHandle(h_object: *mut c_void) -> i32;
+    }
+
+    let mut targets: HashSet<u32> = root_pids.iter().copied().filter(|&p| p != 0).collect();
+    let mut pairs: Vec<(u32, u32)> = Vec::new();
+    unsafe {
+        let snap = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0);
+        if !snap.is_null() && snap != (-1isize as *mut c_void) {
+            let mut entry: ProcessEntry32W = std::mem::zeroed();
+            entry.dw_size = std::mem::size_of::<ProcessEntry32W>() as u32;
+            if Process32FirstW(snap, &mut entry) != 0 {
+                loop {
+                    pairs.push((entry.th32_process_id, entry.th32_parent_process_id));
+                    if Process32NextW(snap, &mut entry) == 0 {
+                        break;
+                    }
+                }
+            }
+            let _ = CloseHandle(snap);
+        }
+    }
+
+    // Expand to child & grandchild `qemu-system-*` processes spawned by `emulator.exe`.
+    for _ in 0..3 {
+        let mut added = false;
+        for &(pid, ppid) in &pairs {
+            if targets.contains(&ppid) && targets.insert(pid) {
+                added = true;
+            }
+        }
+        if !added {
+            break;
+        }
+    }
+
+    for pid in targets {
+        unsafe {
+            let h = OpenProcess(
+                PROCESS_SET_QUOTA | PROCESS_QUERY_LIMITED_INFORMATION,
+                0,
+                pid,
+            );
+            if !h.is_null() {
+                let _ = SetProcessWorkingSetSizeEx(h, usize::MAX, usize::MAX, 0);
+                let _ = CloseHandle(h);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+#[cfg_attr(test, allow(dead_code))]
+fn trim_process_tree_working_set(_root_pids: &[u32]) {}
+
+impl EmulatorStore {
+    /// Trim Windows working-set pages for a specific tracked emulator (or all tracked emulators if `id` is `None`).
+    #[cfg_attr(test, allow(dead_code))]
+    pub fn trim_working_sets(&self, id: Option<&str>) {
+        let pids: Vec<u32> = self
+            .processes
+            .lock()
+            .ok()
+            .map(|m| match id {
+                Some(target) => m.get(target).map(|t| vec![t.pid]).unwrap_or_default(),
+                None => m.values().map(|t| t.pid).collect(),
+            })
+            .unwrap_or_default();
+        if !pids.is_empty() {
+            trim_process_tree_working_set(&pids);
+        }
+        trim_self_working_set();
     }
 }

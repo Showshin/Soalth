@@ -2,6 +2,14 @@
 
 All notable changes to **Soalth** are documented in this file.
 
+## [1.2.5] — 2026-12-30
+
+### Highlights
+- **UI Responsiveness & Streaming Efficiency**: Enabled SQLite WAL mode, offloaded blocking Tauri IPC commands off the UI thread, replaced `dumpsys cpuinfo` fallback with lightweight `/proc/stat` + `/proc/meminfo` reads, pooled zero-copy gRPC frame buffers, auto-suspended streaming when hidden/minimized, and added cooperative macrotask yielding to eliminate UI freezes and cut streaming CPU usage.
+- **Strict FIFO Input & Faster Phone Controls**: Unified keyboard text and control events into a strict FIFO queue with printable-character coalescing, scroll-burst coalescing that cancels immediately on tap, `Ctrl+A/C/X/Z` shortcut forwarding, horizontal/vertical gRPC scrolling, and fast MCP input routing.
+- **Faster Startup & Reliable Offline Detection**: Added instant `Condvar` monitor wakeups, verified Quick Boot snapshot fingerprinting (eliminating false `Failed to load snapshot 'default_boot'` warnings), reliable ADB socket error propagation with CLI fallback, and immediate cleanup of dead device states.
+- **Lean Memory Footprint & WebGL2 Black-Screen Fix**: Lowered default AVD RAM/CPU budgets (`2048 MB / 2 CPU` for API 33–35, `2560 MB` for API 36+, `1536 MB` for API ≤32) with post-boot guest cache trimming and Windows working-set release, preserved WebGL2 drawing buffers on Windows WebView2, and added automatic fallback if Host GPU gRPC emits black frames.
+
 ## [1.2.4] — 2026-12-29
 
 ### Highlights

@@ -245,7 +245,7 @@ test("create device flow with profile search and smart hardware defaults", async
   );
   expect(createCall).toBeTruthy();
   expect(createCall.args.name).toBe("Galaxy_S24_Lab");
-  expect(createCall.args.ramMb).toBe(4096);
+  expect(createCall.args.ramMb).toBe(2048);
   expect(createCall.args.gpuMode).toBe("auto");
 });
 
@@ -1479,6 +1479,147 @@ test("modern SDK API 36.1/37/38 options and external emulator sync panel", async
   await expect(page.locator(".device-card")).toHaveCount(1);
   await expect(page.locator(".device-card")).toContainText("Chess");
   await expect(page.locator(".external-avd-banner")).toHaveCount(0);
+});
+
+test("Rapid typing preserves strict FIFO order, Ctrl shortcuts forward keycombo, and clicks interrupt scroll bursts", async ({
+  page,
+}) => {
+  const received: { kind: string; body: string }[] = [];
+  const server = http.createServer((req, res) => {
+    if (req.method === "OPTIONS") {
+      res.writeHead(204, {
+        "Access-Control-Allow-Origin": "*",
+        "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
+        "Access-Control-Allow-Headers": "*",
+        "Access-Control-Expose-Headers": "X-Input-Engine",
+      });
+      res.end();
+      return;
+    }
+    if (req.method === "POST" && (req.url?.startsWith("/input/") || req.url?.startsWith("/text/"))) {
+      const kind = req.url.startsWith("/text/") ? "text" : "input";
+      const chunks: Buffer[] = [];
+      req.on("data", (c: Buffer) => chunks.push(c));
+      req.on("end", () => {
+        const body = Buffer.concat(chunks).toString("utf8");
+        // Deliberately slower /text/ & scroll responses to expose any out-of-order race.
+        const delay = kind === "text" || body.startsWith("scroll ") ? 35 : 5;
+        setTimeout(() => {
+          received.push({ kind, body });
+          res.writeHead(200, {
+            "Access-Control-Allow-Origin": "*",
+            "Access-Control-Expose-Headers": "X-Input-Engine",
+            "X-Input-Engine": kind === "text" ? "adb" : "grpc",
+            "Content-Length": "2",
+          });
+          res.end("OK");
+        }, delay);
+      });
+      return;
+    }
+    res.writeHead(200, {
+      "Content-Type": "application/octet-stream",
+      "Cache-Control": "no-store",
+      "Access-Control-Allow-Origin": "*",
+    });
+    // Send one tiny 60x120 SLGR frame so canvas becomes live.
+    const w = 60;
+    const h = 120;
+    const px = w * h * 4;
+    const pkt = Buffer.alloc(24 + px, 0x44);
+    pkt.write("SLGR", 0, "ascii");
+    pkt.writeUInt32LE(1080, 4);
+    pkt.writeUInt32LE(2400, 8);
+    pkt.writeUInt32LE(w, 12);
+    pkt.writeUInt32LE(h, 16);
+    pkt.writeUInt32LE(px, 20);
+    res.write(pkt);
+    req.on("close", () => res.end());
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, "127.0.0.1", () => resolve()));
+  const port = (server.address() as { port: number }).port;
+  const streamUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    await page.addInitScript((url: string) => {
+      (window as any).__TAURI_INTERNALS__ = {
+        invoke: async (cmd: string, args: any = {}) => {
+          if (cmd === "list_devices") {
+            return [
+              {
+                id: "fifo_dev",
+                display_name: "Pixel_FIFO",
+                status: "running",
+                port: 5554,
+                api_level: 35,
+                profile: "Pixel 9 Pro",
+              },
+            ];
+          }
+          if (cmd === "studio" && args.op === "stream_info") return { url, token: "tok" };
+          if (cmd === "studio" && args.op === "preferences") return {};
+          if (cmd === "studio" && args.op === "external_emulators") return [];
+          if (cmd === "studio" && args.op === "stats") return { cpu: 10, ram: 1024, total: 4096 };
+          if (cmd === "studio" && args.op === "info")
+            return { sdk: true, adb: true, emulator: true, abi: "x86_64", free: 50e9 };
+          return [];
+        },
+      };
+    }, streamUrl);
+
+    await page.setViewportSize({ width: 1200, height: 760 });
+    await page.goto("/");
+    await page.locator(".device-card").first().click();
+    await page.getByRole("button", { name: "Display", exact: true }).click();
+    const canvas = page.locator(".disp-chassis canvas");
+    await expect(canvas).toBeVisible();
+    const box = (await canvas.boundingBox())!;
+
+    // Focus stage via click, then clear recorded events.
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(80);
+    received.length = 0;
+
+    // 1. Rapid mixed typing ("hi" + Space + "ok" + Enter) must arrive in exact FIFO order.
+    await page.keyboard.press("h");
+    await page.keyboard.press("i");
+    await page.keyboard.press("Space");
+    await page.keyboard.press("o");
+    await page.keyboard.press("k");
+    await page.keyboard.press("Enter");
+    // 2. Ctrl+A must forward keycombo KEYCODE_A 4096 instead of raw "a" text.
+    await page.keyboard.press("Control+a");
+    await page.waitForTimeout(350);
+
+    let typed = "";
+    for (const ev of received) {
+      if (ev.kind === "text") typed += ev.body;
+      else if (ev.body === "keyevent KEYCODE_SPACE") typed += " ";
+      else if (ev.body === "keyevent KEYCODE_ENTER") typed += "\n";
+    }
+    expect(typed).toBe("hi ok\n");
+    expect(received.some((e) => e.kind === "input" && e.body === "keycombo KEYCODE_A 4096")).toBe(
+      true,
+    );
+
+    // 3. Scroll burst coalesces into fewer requests and immediate click drops stale scrolls.
+    received.length = 0;
+    await page.mouse.move(box.x + box.width / 2, box.y + box.height / 2);
+    for (let i = 0; i < 12; i++) {
+      await page.mouse.wheel(0, 120);
+      await page.waitForTimeout(8);
+    }
+    await page.mouse.click(box.x + box.width / 2, box.y + box.height / 2);
+    await page.waitForTimeout(150);
+
+    const scrollCount = received.filter((e) => e.body.startsWith("scroll ")).length;
+    const downIdx = received.findIndex((e) => e.body.startsWith("down "));
+    expect(scrollCount).toBeLessThan(12);
+    expect(downIdx).toBeGreaterThanOrEqual(0);
+  } finally {
+    server.close();
+  }
 });
 
 

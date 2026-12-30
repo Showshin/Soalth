@@ -102,8 +102,8 @@ export default function CreateWizard({
   const [apiId, setApiId] = useState<string>("");
   const [abi, setAbi] = useState("");
   const [tag, setTag] = useState("");
-  const [ramMb, setRamMb] = useState<number>(4096);
-  const [cpuCores, setCpuCores] = useState<number>(4);
+  const [ramMb, setRamMb] = useState<number>(2048);
+  const [cpuCores, setCpuCores] = useState<number>(2);
   const [diskGb, setDiskGb] = useState<number>(6);
   const [gpuMode, setGpuMode] = useState<string>("auto");
   const [hardwareKeyboard, setHardwareKeyboard] = useState(true);
@@ -243,7 +243,13 @@ export default function CreateWizard({
           setApiId(imageApiId(preferred));
           setAbi(preferred.abi);
           setTag(preferred.tag);
-          setRamMb(preferred.api_level >= 33 ? 4096 : 3072);
+          setRamMb(
+            preferred.api_level >= 36
+              ? 2560
+              : preferred.api_level >= 33
+                ? 2048
+                : 1536,
+          );
         }
       })
       .catch((e: any) => {
@@ -369,7 +375,13 @@ export default function CreateWizard({
       });
     if (matching.length > 0) {
       setApiLevel(matching[0].api_level);
-      setRamMb(matching[0].api_level >= 33 ? 4096 : 3072);
+      setRamMb(
+        matching[0].api_level >= 36
+          ? 2560
+          : matching[0].api_level >= 33
+            ? 2048
+            : 1536,
+      );
       setAbi(matching[0].abi);
       const tagMatches = matching.filter((img) => img.abi === matching[0].abi);
       setTag(tagMatches.length > 0 ? tagMatches[0].tag : "");
@@ -984,7 +996,7 @@ export default function CreateWizard({
                       disabled={busy}
                       onChange={(e) => setRamMb(Number(e.target.value))}
                     >
-                      {[2048, 3072, 4096, 6144, 8192].map((n) => (
+                      {[1536, 2048, 2560, 3072, 4096, 6144].map((n) => (
                         <option key={n} value={n}>
                           {n} MB ({(n / 1024).toFixed(n % 1024 ? 1 : 0)} GB)
                         </option>

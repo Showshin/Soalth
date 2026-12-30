@@ -121,21 +121,21 @@ fn pick_device_id(sdk_path: &Path) -> String {
     picked
 }
 
-/// Recommended hardware defaults for smooth, responsive Android emulation without OOM or excess host RAM usage.
-pub fn recommended_ram_mb(api_level: u8, width: Option<u16>) -> u32 {
-    if width.is_some_and(|w| w >= 1200) || api_level >= 36 {
-        4096
+/// Recommended lean hardware defaults inspired by low-footprint runtimes:
+/// keeps host RAM ~1.8–2.6 GB instead of ~5 GB while staying smooth on Android 11–18.
+pub fn recommended_ram_mb(api_level: u8, _width: Option<u16>) -> u32 {
+    if api_level >= 36 {
+        2560
     } else if api_level >= 33 {
-        3072
-    } else {
         2048
+    } else {
+        1536
     }
 }
 
+/// 2 vCPUs keeps Android thread pools lean (fewer idle worker threads & less RAM) while staying snappy.
 pub fn recommended_cpu_cores() -> u8 {
-    std::thread::available_parallelism()
-        .map(|n| (n.get() / 2).clamp(2, 4) as u8)
-        .unwrap_or(4)
+    2
 }
 
 /// Read `SystemImage.TagDisplay` from a system image's `source.properties` if present.
@@ -284,7 +284,7 @@ fn create_avd_native(
         "false"
     };
     let kb = if hardware_keyboard { "yes" } else { "no" };
-    let vm_heap = if ram_mb >= 4096 { 512 } else { 384 };
+    let vm_heap = if ram_mb <= 2560 { 256 } else { 384 };
     let hw_device_name = hw_device_name.unwrap_or("pixel_6_pro");
     let hw_device_manufacturer = hw_device_manufacturer.unwrap_or("Google");
 
@@ -305,6 +305,7 @@ fn create_avd_native(
          abi.type={abi}\n\
          avd.ini.displayname={avd_name}\n\
          avd.ini.encoding=UTF-8\n\
+         disk.cachePartition.size=64MB\n\
          disk.dataPartition.size={disk_gb}G\n\
          fastboot.chosenSnapshotFile=\n\
          fastboot.forceChosenSnapshotBoot=no\n\
@@ -332,8 +333,8 @@ fn create_avd_native(
          hw.mainKeys=no\n\
          hw.ramSize={ram_mb}M\n\
          hw.sdCard=no\n\
-         hw.sensors.orientation=yes\n\
-         hw.sensors.proximity=yes\n\
+         hw.sensors.orientation=no\n\
+         hw.sensors.proximity=no\n\
          hw.trackBall=no\n\
          image.sysdir.1={sys_img_rel}\n\
          runtime.network.latency=none\n\
@@ -596,9 +597,18 @@ pub fn optimize_config_ini(avd_path: &Path, api_level: u8) -> Result<String, Str
             }
         }
     }
-    let target_ram = cur_ram.max(recommended_ram_mb(api_level, width));
-    let target_cpu = cur_cpu.max(recommended_cpu_cores());
-    let vm_heap = if target_ram >= 4096 { "512" } else { "384" };
+    let lean_ram = recommended_ram_mb(api_level, width);
+    let target_ram = if cur_ram == 0 || cur_ram < lean_ram || cur_ram > 3072 {
+        lean_ram
+    } else {
+        cur_ram
+    };
+    let target_cpu = if cur_cpu == 0 || cur_cpu > 4 {
+        recommended_cpu_cores()
+    } else {
+        cur_cpu.min(recommended_cpu_cores())
+    };
+    let vm_heap = if target_ram <= 2560 { "256" } else { "384" };
     update_config_ini(
         avd_path,
         &[
@@ -610,6 +620,9 @@ pub fn optimize_config_ini(avd_path: &Path, api_level: u8) -> Result<String, Str
             ("hw.camera.front", "none".to_string()),
             ("hw.audioInput", "no".to_string()),
             ("hw.sdCard", "no".to_string()),
+            ("hw.sensors.orientation", "no".to_string()),
+            ("hw.sensors.proximity", "no".to_string()),
+            ("disk.cachePartition.size", "64MB".to_string()),
             ("vm.heapSize", vm_heap.to_string()),
             ("fastboot.forceColdBoot", "no".to_string()),
             ("fastboot.forceFastBoot", "yes".to_string()),

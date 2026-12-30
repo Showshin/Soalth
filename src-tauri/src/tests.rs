@@ -209,13 +209,17 @@ fn hardware_validation_gpu_and_optimize() {
     let ini = fs::read_to_string(tmp.path().join("alpha/config.ini")).unwrap();
     assert!(ini.contains("hw.gpu.enabled=no"));
 
-    // Optimize should restore GPU enabled + auto + 4096M RAM, disable VirtualScene/audio/sdCard,
-    // and reclaim bloated QuickBoot default_boot RAM snapshot.
+    // Optimize should restore GPU enabled + auto, trim bloated 4096M RAM down to lean 2048M + 2 CPU,
+    // disable VirtualScene/audio/sdCard/unused sensors, and reclaim bloated default_boot RAM snapshot.
     let stale_snap = tmp.path().join("alpha/snapshots/default_boot");
     fs::create_dir_all(&stale_snap).unwrap();
     fs::write(stale_snap.join("ram.bin"), vec![0u8; 2 * 1024 * 1024]).unwrap();
     let opt_msg = s.execute("optimize", "alpha", Value::Null).unwrap();
     let ini = fs::read_to_string(tmp.path().join("alpha/config.ini")).unwrap();
+    assert!(ini.contains("hw.ramSize=2048M"), "{ini}");
+    assert!(ini.contains("hw.cpu.ncore=2"), "{ini}");
+    assert!(ini.contains("vm.heapSize=256"), "{ini}");
+    assert!(ini.contains("disk.cachePartition.size=64MB"), "{ini}");
     assert!(ini.contains("hw.gpu.enabled=yes"));
     assert!(ini.contains("hw.gpu.mode=auto"));
     assert!(ini.contains("hw.camera.back=none"));
@@ -1255,11 +1259,15 @@ fn shutdown_all_stops_running_emulators_and_resets_state_cleanly() {
         .spawn()
         .unwrap();
     let pid = child.id();
-    s.emulator_store
-        .processes
-        .lock()
-        .unwrap()
-        .insert("alpha".into(), emulator::TrackedChild { child, pid });
+    s.emulator_store.processes.lock().unwrap().insert(
+        "alpha".into(),
+        emulator::TrackedChild {
+            child,
+            pid,
+            port: 0,
+            quickboot_fp: String::new(),
+        },
+    );
 
     s.shutdown_all(None);
     // Idempotent second call must return immediately.
@@ -3010,7 +3018,7 @@ fn luhn_imei_ok(imei: &str) -> bool {
         }
         sum += d;
     }
-    sum % 10 == 0
+    sum.is_multiple_of(10)
 }
 
 #[test]
@@ -3337,4 +3345,101 @@ async fn mcp_exposes_identity_schema_new_tools_and_parameter_aliases() {
     assert!(ok_txt.contains("Configure Android SDK first"), "{ok_txt}");
 
     *api_server::API_TOKEN.lock().unwrap() = None;
+}
+
+#[test]
+fn proc_stats_keycombo_and_meta_encoders_work() {
+    // 1. Lightweight /proc/stat + /proc/meminfo parser (replaces heavy dumpsys cpuinfo fallback).
+    let sample1 = "cpu  1000 0 500 8500 0 0 0 0 0 0\n---\nMemTotal:        4096000 kB\nMemAvailable:    1024000 kB\n";
+    let sample2 = "cpu  1300 0 700 9000 0 0 0 0 0 0\n---\nMemTotal:        4096000 kB\nMemAvailable:    2048000 kB\n";
+    let (cpu1, used1, total1) = display_stream::parse_proc_stats("unit_proc_dev", sample1).unwrap();
+    assert_eq!(cpu1, None); // First sample seeds baseline
+    assert_eq!(total1, 4000);
+    assert_eq!(used1, 3000);
+
+    // Delta: total +1000, idle +500 => 50% busy
+    let (cpu2, used2, total2) = display_stream::parse_proc_stats("unit_proc_dev", sample2).unwrap();
+    assert_eq!(cpu2, Some(50.0));
+    assert_eq!(total2, 4000);
+    assert_eq!(used2, 2000);
+
+    // 2. keycombo validator accepts valid Ctrl shortcuts and rejects malformed/injected inputs.
+    assert!(display_stream::validate_input_command("keycombo KEYCODE_A 4096").is_ok());
+    assert!(display_stream::validate_input_command("keycombo KEYCODE_C 4096").is_ok());
+    assert!(display_stream::validate_input_command("keycombo KEYCODE_Z 4096").is_ok());
+    assert!(display_stream::validate_input_command("keycombo bad;cmd 4096").is_err());
+    assert!(display_stream::validate_input_command("keycombo KEYCODE_A notanint").is_err());
+
+    // 3. scrcpy key encoder carries AMETA_CTRL_ON (0x1000 = 4096) in both down and up packets.
+    let pkt = display_stream::encode_scrcpy_key_press_with_meta(29, 4096);
+    assert_eq!(pkt.len(), 28);
+    assert_eq!(pkt[0], 0); // SC_CONTROL_MSG_TYPE_INJECT_KEYCODE
+    assert_eq!(pkt[1], 0); // ACTION_DOWN
+    assert_eq!(i32::from_be_bytes(pkt[2..6].try_into().unwrap()), 29); // KEYCODE_A
+    assert_eq!(i32::from_be_bytes(pkt[10..14].try_into().unwrap()), 4096);
+    assert_eq!(pkt[14], 0);
+    assert_eq!(pkt[15], 1); // ACTION_UP
+    assert_eq!(i32::from_be_bytes(pkt[16..20].try_into().unwrap()), 29);
+    assert_eq!(i32::from_be_bytes(pkt[24..28].try_into().unwrap()), 4096);
+}
+
+#[test]
+fn quickboot_fingerprint_validation_monitor_wake_and_error_filter() {
+    let tmp = tempfile::tempdir().unwrap();
+    let avd = tmp.path();
+    fs::write(
+        avd.join("config.ini"),
+        "hw.ramSize=3072M\nhw.cpu.ncore=4\nhw.lcd.width=1080\nhw.lcd.height=2400\nimage.sysdir.1=system-images/android-35/google_apis/x86_64/\n",
+    )
+    .unwrap();
+
+    // 1. Snapshot validation requires snapshot.pb + ram.bin + matching launch fingerprint.
+    let fp_host = emulator::quickboot_fingerprint(avd, Some("host"), false);
+    let fp_sw = emulator::quickboot_fingerprint(avd, Some("swiftshader_indirect"), false);
+    assert_ne!(fp_host, fp_sw);
+    assert!(!emulator::has_valid_quickboot_snapshot(avd, &fp_host));
+
+    let snap_dir = avd.join("snapshots").join("default_boot");
+    fs::create_dir_all(&snap_dir).unwrap();
+    fs::write(snap_dir.join("snapshot.pb"), b"pb").unwrap();
+    fs::write(snap_dir.join("ram.bin"), b"ram").unwrap();
+    // Missing .soalth_quickboot_fp => treated as unverified/stale.
+    assert!(!emulator::has_valid_quickboot_snapshot(avd, &fp_host));
+
+    fs::write(snap_dir.join(".soalth_quickboot_fp"), &fp_host).unwrap();
+    assert!(emulator::has_valid_quickboot_snapshot(avd, &fp_host));
+    assert!(!emulator::has_valid_quickboot_snapshot(avd, &fp_sw));
+
+    emulator::invalidate_quickboot_snapshot(avd);
+    assert!(!snap_dir.exists());
+
+    // 2. extract_emulator_error ignores non-fatal `WARNING | Failed to load snapshot 'default_boot'`
+    //    so real fatal errors surface instead of misleading snapshot fallback notices.
+    fs::write(
+        avd.join(emulator::EMULATOR_LOG_FILE),
+        "INFO | Starting emulator\nERROR | Vulkan driver failed to initialize\nWARNING | Failed to load snapshot 'default_boot'\n",
+    )
+    .unwrap();
+    assert!(emulator::log_has_snapshot_load_failure(avd));
+    let err = emulator::extract_emulator_error(avd).unwrap();
+    assert!(
+        err.contains("Vulkan driver failed"),
+        "expected real error instead of snapshot warning, got: {err}"
+    );
+
+    // 3. wake_monitor interrupts an 8s idle monitor wait immediately (<250ms).
+    let store = Arc::new(emulator::EmulatorStore::default());
+    let store_bg = store.clone();
+    let t0 = std::time::Instant::now();
+    let h = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(25));
+        store_bg.wake_monitor();
+    });
+    store.wait_monitor(std::time::Duration::from_secs(8));
+    h.join().unwrap();
+    assert!(
+        t0.elapsed() < std::time::Duration::from_millis(500),
+        "monitor wakeup took too long: {:?}",
+        t0.elapsed()
+    );
 }

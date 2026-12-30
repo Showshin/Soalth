@@ -128,8 +128,11 @@ async fn install_system_image_cmd(
 
 // ── Device CRUD ──
 #[tauri::command]
-fn list_devices(store: tauri::State<Arc<DeviceStore>>) -> Res<Vec<Device>> {
-    store.list()
+async fn list_devices(store: tauri::State<'_, Arc<DeviceStore>>) -> Res<Vec<Device>> {
+    let store = store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || store.list())
+        .await
+        .map_err(error)?
 }
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
@@ -239,34 +242,49 @@ async fn set_device_proxy(
     .await
 }
 #[tauri::command]
-fn enable_proxy(
-    proxy_store: tauri::State<Arc<ProxyStore>>,
+async fn enable_proxy(
+    proxy_store: tauri::State<'_, Arc<ProxyStore>>,
     id: String,
 ) -> Result<Option<ProxyConfig>, String> {
-    Ok(proxy_store.get(&id))
+    let proxy_store = proxy_store.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(proxy_store.get(&id)))
+        .await
+        .map_err(error)?
 }
 
 // ── Profiles ──
 #[tauri::command]
-fn list_profiles() -> Vec<FingerprintProfile> {
-    let dir = paths::profiles_dir();
-    let list = fingerprint::list_profiles(&dir);
-    if list.is_empty() {
-        paths::ensure_default_profiles();
-        return fingerprint::list_profiles(&dir);
-    }
-    list
+async fn list_profiles() -> Result<Vec<FingerprintProfile>, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let dir = paths::profiles_dir();
+        let list = fingerprint::list_profiles(&dir);
+        if list.is_empty() {
+            paths::ensure_default_profiles();
+            return fingerprint::list_profiles(&dir);
+        }
+        list
+    })
+    .await
+    .map_err(error)
 }
 
 #[tauri::command]
-fn create_profile(profile: FingerprintProfile) -> Result<FingerprintProfile, String> {
-    fingerprint::save_profile(&paths::profiles_dir(), &profile)?;
-    Ok(profile)
+async fn create_profile(profile: FingerprintProfile) -> Result<FingerprintProfile, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fingerprint::save_profile(&paths::profiles_dir(), &profile)?;
+        Ok(profile)
+    })
+    .await
+    .map_err(error)?
 }
 
 #[tauri::command]
-fn delete_profile(name: String) -> Result<(), String> {
-    fingerprint::delete_profile(&paths::profiles_dir(), &name)
+async fn delete_profile(name: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        fingerprint::delete_profile(&paths::profiles_dir(), &name)
+    })
+    .await
+    .map_err(error)?
 }
 
 #[tauri::command]
@@ -492,16 +510,22 @@ async fn gps_set(
 
 // ── API Server ──
 #[tauri::command]
-fn start_api_server(
-    api_state: tauri::State<Arc<api_server::AppState>>,
-    config: tauri::State<Arc<Mutex<Config>>>,
+async fn start_api_server(
+    api_state: tauri::State<'_, Arc<api_server::AppState>>,
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
     port: u16,
 ) -> Result<String, String> {
-    api_server::start_api_server(api_state.inner().clone(), port)?;
-    let token = config.lock().map_err(error)?.api_token.clone();
-    Ok(format!(
-        "API server started on port {port}.\nAuth header required: x-api-token: {token}"
-    ))
+    let api_state = api_state.inner().clone();
+    let config = config.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        api_server::start_api_server(api_state, port)?;
+        let token = config.lock().map_err(error)?.api_token.clone();
+        Ok(format!(
+            "API server started on port {port}.\nAuth header required: x-api-token: {token}"
+        ))
+    })
+    .await
+    .map_err(error)?
 }
 
 #[tauri::command]
@@ -1184,30 +1208,39 @@ async fn install_magisk_apk(
 
 // ── Config ──
 #[tauri::command]
-fn get_config(config: tauri::State<Arc<Mutex<Config>>>) -> Config {
-    config.lock().unwrap().clone()
+async fn get_config(config: tauri::State<'_, Arc<Mutex<Config>>>) -> Result<Config, String> {
+    let config = config.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || Ok(config.lock().map_err(error)?.clone()))
+        .await
+        .map_err(error)?
 }
 
 #[tauri::command]
-fn set_sdk_path(
-    config: tauri::State<Arc<Mutex<Config>>>,
-    config_path_state: tauri::State<PathBuf>,
+async fn set_sdk_path(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    config_path_state: tauri::State<'_, PathBuf>,
     path: String,
 ) -> Result<(), String> {
-    let mut guard = config.lock().map_err(error)?;
-    let mut cfg = guard.clone();
-    cfg.sdk_path = Some(path);
-    config::save(&config_path_state, &cfg)?;
-    *guard = cfg;
-    sdk::invalidate_image_cache();
-    Ok(())
+    let config = config.inner().clone();
+    let config_path_state = config_path_state.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = config.lock().map_err(error)?;
+        let mut cfg = guard.clone();
+        cfg.sdk_path = Some(path);
+        config::save(&config_path_state, &cfg)?;
+        *guard = cfg;
+        sdk::invalidate_image_cache();
+        Ok(())
+    })
+    .await
+    .map_err(error)?
 }
 
 #[tauri::command]
 #[allow(clippy::too_many_arguments)]
-fn update_config(
-    config: tauri::State<Arc<Mutex<Config>>>,
-    config_path: tauri::State<PathBuf>,
+async fn update_config(
+    config: tauri::State<'_, Arc<Mutex<Config>>>,
+    config_path: tauri::State<'_, PathBuf>,
     sdk_path: Option<String>,
     devices_dir: Option<String>,
     api_server_port: Option<u16>,
@@ -1217,46 +1250,52 @@ fn update_config(
     default_abi: Option<String>,
     default_tag: Option<String>,
 ) -> Result<(), String> {
-    let mut guard = config.lock().map_err(error)?;
-    let mut cfg = guard.clone();
-    if let Some(v) = sdk_path {
-        cfg.sdk_path = if v.trim().is_empty() {
-            sdk::detect_sdk().map(|p| p.to_string_lossy().into())
-        } else {
-            Some(v)
-        };
-        sdk::invalidate_image_cache();
-    }
-    if let Some(v) = devices_dir {
-        if v != "devices" && !PathBuf::from(&v).is_absolute() {
-            return Err("Enter an absolute directory".into());
+    let config = config.inner().clone();
+    let config_path = config_path.inner().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut guard = config.lock().map_err(error)?;
+        let mut cfg = guard.clone();
+        if let Some(v) = sdk_path {
+            cfg.sdk_path = if v.trim().is_empty() {
+                sdk::detect_sdk().map(|p| p.to_string_lossy().into())
+            } else {
+                Some(v)
+            };
+            sdk::invalidate_image_cache();
         }
-        cfg.devices_dir = v;
-    }
-    if let Some(v) = api_server_port {
-        if v == 0 {
-            return Err("Choose a nonzero port".into());
+        if let Some(v) = devices_dir {
+            if v != "devices" && !PathBuf::from(&v).is_absolute() {
+                return Err("Enter an absolute directory".into());
+            }
+            cfg.devices_dir = v;
         }
-        cfg.api_server_port = v;
-    }
-    if let Some(v) = default_headless {
-        cfg.default_headless = v;
-    }
-    if let Some(v) = auto_start_api {
-        cfg.auto_start_api = v;
-    }
-    if let Some(v) = default_api_level {
-        cfg.default_api_level = v;
-    }
-    if let Some(v) = default_abi {
-        cfg.default_abi = v;
-    }
-    if let Some(v) = default_tag {
-        cfg.default_tag = v;
-    }
-    config::save(&config_path, &cfg)?;
-    *guard = cfg;
-    Ok(())
+        if let Some(v) = api_server_port {
+            if v == 0 {
+                return Err("Choose a nonzero port".into());
+            }
+            cfg.api_server_port = v;
+        }
+        if let Some(v) = default_headless {
+            cfg.default_headless = v;
+        }
+        if let Some(v) = auto_start_api {
+            cfg.auto_start_api = v;
+        }
+        if let Some(v) = default_api_level {
+            cfg.default_api_level = v;
+        }
+        if let Some(v) = default_abi {
+            cfg.default_abi = v;
+        }
+        if let Some(v) = default_tag {
+            cfg.default_tag = v;
+        }
+        config::save(&config_path, &cfg)?;
+        *guard = cfg;
+        Ok(())
+    })
+    .await
+    .map_err(error)?
 }
 
 #[tauri::command]

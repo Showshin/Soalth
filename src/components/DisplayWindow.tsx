@@ -71,20 +71,36 @@ export default function DisplayWindow() {
     };
   }, [showToast]);
 
+  const statusInFlightRef = useRef(false);
+  const lastDeviceJsonRef = useRef("");
+
   const loadStatus = useCallback(async () => {
-    if (!id) return;
+    if (!id || statusInFlightRef.current) return;
+    statusInFlightRef.current = true;
     try {
       const list = await invoke<Device[]>("list_devices");
       const found = list.find((d) => d.id === id) || null;
-      setDevice(found);
+      const json = JSON.stringify(found);
+      if (json !== lastDeviceJsonRef.current) {
+        lastDeviceJsonRef.current = json;
+        setDevice(found);
+      }
     } catch {
       // Ignore transient polling failures
+    } finally {
+      statusInFlightRef.current = false;
     }
   }, [id]);
 
   useEffect(() => {
     loadStatus();
-    const timer = window.setInterval(loadStatus, 1800);
+    const timer = window.setInterval(() => {
+      if (!document.hidden) loadStatus();
+    }, 4000);
+    const onVisChange = () => {
+      if (!document.hidden) loadStatus();
+    };
+    document.addEventListener("visibilitychange", onVisChange);
     let unlisten: UnlistenFn | null = null;
     let closed = false;
     const hasTauri =
@@ -103,6 +119,7 @@ export default function DisplayWindow() {
     return () => {
       closed = true;
       window.clearInterval(timer);
+      document.removeEventListener("visibilitychange", onVisChange);
       if (unlisten) unlisten();
     };
   }, [loadStatus]);

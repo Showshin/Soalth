@@ -233,32 +233,78 @@ export default function App() {
     );
   }, []);
 
-  const loadDevices = useCallback(async () => {
-    try {
-      const list = await invoke<Device[]>("list_devices");
-      setDevices(list);
-      setBootSince((prev) => {
-        const next = { ...prev };
-        const now = Math.floor(Date.now() / 1000);
-        for (const d of list) {
-          if (["starting", "booting", "stopping"].includes(d.status)) {
-            if (!next[d.id]) next[d.id] = now;
-          } else {
-            delete next[d.id];
+  const loadInFlightRef = useRef(false);
+  const lastDevicesJsonRef = useRef("");
+  const lastPrefJsonRef = useRef("");
+  const lastExtJsonRef = useRef("");
+  const lastExtScanAtRef = useRef(0);
+
+  const loadDevices = useCallback(
+    async (opts?: { includeExternal?: boolean }) => {
+      if (loadInFlightRef.current) return;
+      loadInFlightRef.current = true;
+      try {
+        const list = await invoke<Device[]>("list_devices");
+        const listJson = JSON.stringify(list);
+        if (listJson !== lastDevicesJsonRef.current) {
+          lastDevicesJsonRef.current = listJson;
+          setDevices(list);
+        }
+        setBootSince((prev) => {
+          let changed = false;
+          const next = { ...prev };
+          const now = Math.floor(Date.now() / 1000);
+          for (const d of list) {
+            if (["starting", "booting", "stopping"].includes(d.status)) {
+              if (!next[d.id]) {
+                next[d.id] = now;
+                changed = true;
+              }
+            } else if (d.id in next) {
+              delete next[d.id];
+              changed = true;
+            }
+          }
+          return changed ? next : prev;
+        });
+
+        const nowMs = Date.now();
+        const shouldScanExternal =
+          opts?.includeExternal === true ||
+          lastExtScanAtRef.current === 0 ||
+          nowMs - lastExtScanAtRef.current >= 15000;
+        if (shouldScanExternal) {
+          lastExtScanAtRef.current = nowMs;
+        }
+
+        const [p, ext] = await Promise.all([
+          studio("preferences").catch(() => null),
+          shouldScanExternal
+            ? studio<ExternalAvd[]>("external_emulators").catch(() => null)
+            : Promise.resolve(null),
+        ]);
+        if (p) {
+          const pJson = JSON.stringify(p);
+          if (pJson !== lastPrefJsonRef.current) {
+            lastPrefJsonRef.current = pJson;
+            prefs(p);
           }
         }
-        return next;
-      });
-      const [p, ext] = await Promise.all([
-        studio("preferences").catch(() => null),
-        studio<ExternalAvd[]>("external_emulators").catch(() => null),
-      ]);
-      if (p) prefs(p);
-      if (Array.isArray(ext)) setExternalAvds(ext);
-    } catch (e) {
-      showToast(String(e), "error");
-    }
-  }, [showToast]);
+        if (Array.isArray(ext)) {
+          const extJson = JSON.stringify(ext);
+          if (extJson !== lastExtJsonRef.current) {
+            lastExtJsonRef.current = extJson;
+            setExternalAvds(ext);
+          }
+        }
+      } catch (e) {
+        showToast(String(e), "error");
+      } finally {
+        loadInFlightRef.current = false;
+      }
+    },
+    [showToast],
+  );
 
   const handleStopExternal = useCallback(
     async (ext: ExternalAvd) => {
@@ -267,7 +313,7 @@ export default function App() {
       try {
         await studio("stop_external", "", { port: ext.port });
         showToast(`Stopped external emulator ${ext.name}`, "success");
-        setTimeout(() => loadDevices(), 800);
+        setTimeout(() => loadDevices({ includeExternal: true }), 800);
       } catch (e) {
         showToast(String(e), "error");
       } finally {
@@ -291,7 +337,7 @@ export default function App() {
           name: ext.name,
         });
         showToast(`Imported "${ext.name}" into Soalth`, "success");
-        await loadDevices();
+        await loadDevices({ includeExternal: true });
         if (imported?.id) setSelectedDeviceId(imported.id);
       } catch (e) {
         showToast(String(e), "error");
@@ -313,7 +359,7 @@ export default function App() {
   }, [bootSince]);
 
   useEffect(() => {
-    loadDevices();
+    loadDevices({ includeExternal: true });
     studio("info")
       .then((i) => {
         if (!i.sdk || !i.adb || !i.emulator) go("workspace");
@@ -337,7 +383,13 @@ export default function App() {
       })
       .catch(() => {});
 
-    const interval = setInterval(loadDevices, 3000);
+    const interval = setInterval(() => {
+      if (!document.hidden) loadDevices();
+    }, 5000);
+    const onVisChange = () => {
+      if (!document.hidden) loadDevices();
+    };
+    document.addEventListener("visibilitychange", onVisChange);
     const unlisteners: UnlistenFn[] = [];
     let closed = false;
 
@@ -420,6 +472,7 @@ export default function App() {
       closed = true;
       unlisteners.forEach((fn) => fn());
       clearInterval(interval);
+      document.removeEventListener("visibilitychange", onVisChange);
       window.removeEventListener("feedback", feedback);
       window.removeEventListener("keydown", shortcuts);
     };

@@ -439,6 +439,20 @@ impl AppState {
                 d.status = "starting".into();
                 s.update(&d)?;
                 self.emit_devices_changed();
+                self.emulator_store.wake_monitor();
+
+                // Pre-warm ADB daemon in parallel with QEMU launch so the first boot check
+                // doesn't pay a 2–3s cold ADB daemon startup delay on Windows.
+                #[cfg(not(test))]
+                {
+                    let sdk_warm = sdk.clone();
+                    std::thread::spawn(move || {
+                        if !crate::display_stream::is_adb_server_listening() {
+                            let _ = emulator::adb(&sdk_warm, &["start-server"], 8);
+                        }
+                    });
+                }
+
                 self.emit_progress(
                     id,
                     "start",
@@ -497,6 +511,7 @@ impl AppState {
                         return Err(format!("Emulator failed to start: {err_reason}"));
                     }
                 }
+                self.emulator_store.wake_monitor();
                 if !headless {
                     if let Ok(guard) = self.app_handle.lock() {
                         if let Some(app) = guard.as_ref() {
@@ -527,6 +542,8 @@ impl AppState {
                     {
                         return Err("Finish recording first".into());
                     }
+                    let was_running = d.status == "running";
+                    let qb_fp = self.emulator_store.tracked_quickboot_fp(id);
                     d.status = "stopping".into();
                     s.update(&d)?;
                     self.emit_devices_changed();
@@ -539,6 +556,27 @@ impl AppState {
                         }
                     }
                     std::thread::sleep(Duration::from_millis(120));
+
+                    // Seed a verified Quick Boot snapshot ONCE on normal graceful stop so future
+                    // starts boot in 2–5s while subsequent stops remain ~1s (`-no-snapshot-save`).
+                    #[cfg(not(test))]
+                    if !force && was_running {
+                        if let Some(ref fp) = qb_fp {
+                            if !emulator::has_valid_quickboot_snapshot(&dir, fp) {
+                                self.emit_progress(
+                                    id,
+                                    "stop",
+                                    "Saving Quick Boot snapshot…",
+                                    Some(25),
+                                    "Speeds up future starts",
+                                );
+                                let _ = emulator::save_quickboot_snapshot(&sdk, &d, &dir, fp);
+                            }
+                        }
+                    }
+                    #[cfg(test)]
+                    let _ = (was_running, qb_fp);
+
                     self.emit_progress(
                         id,
                         "stop",
@@ -547,7 +585,7 @@ impl AppState {
                         } else {
                             "Stopping emulator cleanly…"
                         },
-                        Some(35),
+                        Some(45),
                         &format!("Port {}", d.port),
                     );
                     if let Err(e) = self.emulator_store.stop(&sdk, &d, &dir, force) {
@@ -568,6 +606,8 @@ impl AppState {
                 d.reset();
                 s.update(&d)?;
                 self.clear_identity_state(id);
+                self.emulator_store.wake_monitor();
+                emulator::trim_self_working_set();
                 Ok(json!({"status":"stopped"}))
             }
             "proxy" => {
@@ -837,8 +877,26 @@ impl AppState {
         // 2. Scan live `adb devices` so any running emulator launched outside Soalth is immediately visible.
         if let Ok(sdk) = self.sdk() {
             if sdk::get_adb_path(&sdk).is_file() {
-                if let Ok(bytes) = emulator::adb(&sdk, &["devices"], 4) {
-                    for line in String::from_utf8_lossy(&bytes).lines() {
+                let raw_devices: Option<String> = {
+                    #[cfg(not(test))]
+                    {
+                        crate::display_stream::adb_host_devices_fast()
+                            .ok()
+                            .or_else(|| {
+                                emulator::adb(&sdk, &["devices"], 4)
+                                    .ok()
+                                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                            })
+                    }
+                    #[cfg(test)]
+                    {
+                        emulator::adb(&sdk, &["devices"], 4)
+                            .ok()
+                            .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    }
+                };
+                if let Some(devices_out) = raw_devices {
+                    for line in devices_out.lines() {
                         let mut parts = line.split_whitespace();
                         let Some(port) = parts
                             .next()
@@ -847,12 +905,15 @@ impl AppState {
                         else {
                             continue;
                         };
+                        // Skip ports already owned by a managed Soalth emulator without spawning adb.
+                        if managed_ports.contains(&port) {
+                            continue;
+                        }
                         let adb_state = parts.next().unwrap_or("");
                         let detected_name = emulator::detect_avd_name(&sdk, port, adb_state);
                         if detected_name
                             .as_ref()
                             .is_some_and(|n| managed_avds.contains(n))
-                            || (detected_name.is_none() && managed_ports.contains(&port))
                         {
                             continue;
                         }
@@ -1002,36 +1063,94 @@ impl AppState {
         std::thread::spawn(move || {
             self.reconcile_on_startup();
             let mut misses = std::collections::HashMap::<String, u32>::new();
+            let mut port_avd_cache = std::collections::HashMap::<u16, (String, String)>::new();
+            let mut last_reconcile = std::time::Instant::now();
             while !self.emulator_store.is_shutting_down() {
-                let next_secs = match self.refresh(&mut misses) {
-                    Ok(secs) => secs,
+                let run_reconcile = last_reconcile.elapsed() >= Duration::from_secs(30);
+                if run_reconcile {
+                    last_reconcile = std::time::Instant::now();
+                }
+                let next_wait = match self.refresh_with_cache(
+                    &mut misses,
+                    Some(&mut port_avd_cache),
+                    run_reconcile,
+                ) {
+                    Ok(dur) => dur,
                     Err(e) => {
                         eprintln!("{e}");
-                        3
+                        Duration::from_secs(2)
                     }
                 };
-                std::thread::sleep(Duration::from_secs(next_secs));
+                if self.emulator_store.is_shutting_down() {
+                    break;
+                }
+                self.emulator_store.wait_monitor(next_wait);
             }
         });
     }
+    #[cfg(test)]
     pub(crate) fn refresh(&self, misses: &mut std::collections::HashMap<String, u32>) -> Res<u64> {
-        if self.reconcile_orphans_on_startup() {
+        Ok(self
+            .refresh_with_cache(misses, None, true)?
+            .as_secs()
+            .max(1))
+    }
+    fn refresh_with_cache(
+        &self,
+        misses: &mut std::collections::HashMap<String, u32>,
+        mut port_avd_cache: Option<&mut std::collections::HashMap<u16, (String, String)>>,
+        reconcile_orphans: bool,
+    ) -> Res<Duration> {
+        if reconcile_orphans && self.reconcile_orphans_on_startup() {
             self.emit_devices_changed();
         }
         let Ok(sdk) = self.sdk() else {
-            return Ok(5);
+            return Ok(Duration::from_secs(5));
         };
         let s = &self.device_store;
         let list = s.list()?;
         if list.is_empty() {
-            return Ok(5);
+            return Ok(Duration::from_secs(5));
         }
 
-        let bytes = emulator::adb(&sdk, &["devices"], 10)?;
+        let any_active_port = list.iter().any(|d| d.port != 0);
+        let devices_out: String = {
+            #[cfg(not(test))]
+            {
+                match crate::display_stream::adb_host_devices_fast() {
+                    Ok(out) if !out.trim().is_empty() || !any_active_port => out,
+                    _ => {
+                        let bytes = emulator::adb(&sdk, &["devices"], 10)?;
+                        String::from_utf8_lossy(&bytes).into_owned()
+                    }
+                }
+            }
+            #[cfg(test)]
+            {
+                let _ = any_active_port;
+                let bytes = emulator::adb(&sdk, &["devices"], 10)?;
+                String::from_utf8_lossy(&bytes).into_owned()
+            }
+        };
+
+        // Pre-seed known `(port -> avd_name)` for our own tracked live child processes so we
+        // avoid spawning slow `adb emu avd name` subprocesses on every 400 ms boot tick.
+        let mut tracked_port_avds = std::collections::HashMap::<u16, String>::new();
+        if let Ok(mut children) = self.emulator_store.processes.lock() {
+            for dev in &list {
+                if let Some(tracked) = children.get_mut(&dev.id) {
+                    if tracked.port != 0 && tracked.child.try_wait().ok().flatten().is_none() {
+                        tracked_port_avds.insert(tracked.port, dev.avd_name.clone());
+                    }
+                }
+            }
+        }
+
         let mut names = std::collections::HashMap::new();
         let mut port_owners = std::collections::HashMap::new();
         let mut adb_states = std::collections::HashMap::new();
-        for line in String::from_utf8_lossy(&bytes).lines() {
+        let mut seen_ports = std::collections::HashSet::new();
+        for line in devices_out.lines() {
             let mut parts = line.split_whitespace();
             let Some(p) = parts
                 .next()
@@ -1041,11 +1160,29 @@ impl AppState {
                 continue;
             };
             let state = parts.next().unwrap_or("");
+            seen_ports.insert(p);
             adb_states.insert(p, state.to_string());
-            if let Some(avd_name) = emulator::detect_avd_name(&sdk, p, state) {
+            let cached_name = tracked_port_avds.get(&p).cloned().or_else(|| {
+                port_avd_cache
+                    .as_deref()
+                    .and_then(|c| c.get(&p))
+                    .filter(|(cached_st, _)| cached_st == state)
+                    .map(|(_, avd)| avd.clone())
+            });
+            let avd_name = cached_name.or_else(|| {
+                let detected = emulator::detect_avd_name(&sdk, p, state)?;
+                if let Some(cache) = port_avd_cache.as_deref_mut() {
+                    cache.insert(p, (state.to_string(), detected.clone()));
+                }
+                Some(detected)
+            });
+            if let Some(avd_name) = avd_name {
                 port_owners.insert(p, avd_name.clone());
                 names.insert(avd_name, p);
             }
+        }
+        if let Some(cache) = port_avd_cache {
+            cache.retain(|p, _| seen_ports.contains(p));
         }
         let mut changed = false;
         let mut any_transitioning = false;
@@ -1074,7 +1211,7 @@ impl AppState {
             drop(children);
             let missed = misses.entry(d.id.clone()).or_default();
 
-            // Primary match: verified AVD name via `emu avd name` or `getprop ro.boot.qemu.avd_name`.
+            // Primary match: verified AVD name via tracked child, cache, `emu avd name`, or `getprop`.
             // Fallback match: our own tracked active process is online (`device`) on its assigned port
             // and no other AVD claims that port (protects against Windows console auth token mismatches).
             let matched_port = names.get(&d.avd_name).copied().or_else(|| {
@@ -1092,50 +1229,82 @@ impl AppState {
             if let Some(p) = matched_port {
                 d.port = p;
                 let adb_ready = adb_states.get(&p).is_some_and(|st| st == "device");
-                if adb_ready
-                    && command(&sdk, p, &["shell", "getprop", "sys.boot_completed"])
-                        .is_ok_and(|x| x == "1")
-                {
+                let boot_completed = if adb_ready {
+                    #[cfg(not(test))]
+                    {
+                        match crate::display_stream::adb_getprop_fast(p, "sys.boot_completed") {
+                            Ok(ref x) if x == "1" => true,
+                            // If already running or fast TCP failed, verify with adb CLI before counting a miss.
+                            Err(_) => command(&sdk, p, &["shell", "getprop", "sys.boot_completed"])
+                                .is_ok_and(|x| x == "1"),
+                            Ok(_) if old == "running" => {
+                                command(&sdk, p, &["shell", "getprop", "sys.boot_completed"])
+                                    .is_ok_and(|x| x == "1")
+                            }
+                            Ok(_) => false,
+                        }
+                    }
+                    #[cfg(test)]
+                    {
+                        command(&sdk, p, &["shell", "getprop", "sys.boot_completed"])
+                            .is_ok_and(|x| x == "1")
+                    }
+                } else {
+                    false
+                };
+                if boot_completed {
                     *missed = 0;
                     d.status = "running".into();
                 } else {
                     *missed += 1;
                     if adb_states.get(&p).is_some_and(|st| st == "offline")
-                        && (*missed == 15 || *missed == 35)
+                        && (*missed == 15 || *missed == 35 || *missed == 70)
                     {
                         let _ = emulator::adb(&sdk, &["reconnect", "offline"], 3);
                     }
-                    // Allow up to ~5 minutes (300 ticks) for first cold boot before flagging unresponsive.
-                    if *missed > 300 {
+                    // Allow up to ~4 minutes (600 x 400 ms ticks) for first cold boot before flagging unresponsive.
+                    if *missed > 600 {
                         d.status = "unresponsive".into();
-                    } else if old == "running" && *missed >= 3 {
-                        d.status = "offline".into();
-                    } else if old != "running" {
+                    } else if old == "running" {
+                        // Never flap a live running device to `offline` while ADB still reports `device`
+                        // unless 10 consecutive probes fail; if ADB reports `offline`, allow 3 ticks.
+                        let limit = if adb_ready { 10 } else { 3 };
+                        if *missed >= limit {
+                            d.status = "offline".into();
+                        }
+                    } else {
                         d.status = "booting".into();
                     }
                 }
             } else if port != 0 {
                 *missed += 1;
                 let port_free = emulator::free(port);
-                if !active && port_free && (failed || old == "offline" || *missed >= 3) {
+                if !active
+                    && port_free
+                    && (failed || old == "offline" || old == "running" || *missed >= 3)
+                {
+                    let avd_dir = s.devices_dir.join(&d.id);
+                    if emulator::log_has_snapshot_load_failure(&avd_dir) {
+                        emulator::invalidate_quickboot_snapshot(&avd_dir);
+                    }
+                    crate::display_stream::close_device_session(&d.id);
                     d.reset();
                     if failed {
                         d.status = "failed".into();
-                        if let Some(err_detail) =
-                            emulator::extract_emulator_error(&s.devices_dir.join(&d.id))
-                        {
+                        if let Some(err_detail) = emulator::extract_emulator_error(&avd_dir) {
                             s.event(&format!("{} • failed: {}", d.id, err_detail));
                         }
                     } else {
-                        lib::clean_stale_locks(&s.devices_dir.join(&d.id));
+                        lib::clean_stale_locks(&avd_dir);
                     }
                     *missed = 0;
-                } else if *missed > 300 {
+                    emulator::trim_self_working_set();
+                } else if *missed > 600 {
                     d.status = "unresponsive".into();
                 } else if old == "starting" || old == "booting" {
                     // Never drop an actively booting emulator to `offline` while its process or port is alive.
                     if adb_states.get(&port).is_some_and(|st| st == "offline")
-                        && (*missed == 15 || *missed == 35)
+                        && (*missed == 15 || *missed == 35 || *missed == 70)
                     {
                         let _ = emulator::adb(&sdk, &["reconnect", "offline"], 3);
                     }
@@ -1145,6 +1314,10 @@ impl AppState {
                 } else if old == "running" && *missed < 3 {
                     // Absorb brief 1–2 tick ADB hiccups without flapping to offline.
                 } else {
+                    let avd_dir = s.devices_dir.join(&d.id);
+                    if emulator::log_has_snapshot_load_failure(&avd_dir) {
+                        emulator::invalidate_quickboot_snapshot(&avd_dir);
+                    }
                     d.status = "offline".into();
                 }
             }
@@ -1156,6 +1329,27 @@ impl AppState {
                 s.update(&d)?;
                 s.event(&format!("{} • {}", d.id, d.status));
                 if d.status == "running" {
+                    // Post-boot memory trim (inspired by Tinydroid's Keeper & Windows working-set
+                    // trimmer): drops one-time boot caches inside Android and releases cold QEMU
+                    // boot pages back to Windows Standby RAM once boot settles (~5s).
+                    #[cfg(not(test))]
+                    {
+                        let emu_store_trim = self.emulator_store.clone();
+                        let trim_id = d.id.clone();
+                        let trim_port = d.port;
+                        let store_chk = self.device_store.clone();
+                        std::thread::spawn(move || {
+                            std::thread::sleep(Duration::from_secs(5));
+                            if store_chk
+                                .get(&trim_id)
+                                .is_some_and(|cur| cur.status == "running" && cur.port == trim_port)
+                            {
+                                crate::display_stream::trim_guest_memory_fast(trim_port);
+                                emu_store_trim.trim_working_sets(Some(&trim_id));
+                            }
+                        });
+                    }
+
                     // Run post-boot proxy & identity setup asynchronously so it doesn't stall
                     // status updates for other running/booting devices.
                     let sdk_bg = sdk.clone();
@@ -1202,12 +1396,15 @@ impl AppState {
         let any_running = s
             .list()
             .is_ok_and(|all| all.iter().any(|d| d.port != 0 || d.status == "running"));
+        if !any_transitioning && !any_running && reconcile_orphans {
+            emulator::trim_self_working_set();
+        }
         Ok(if any_transitioning {
-            1
+            Duration::from_millis(400)
         } else if any_running {
-            3
+            Duration::from_secs(4)
         } else {
-            6
+            Duration::from_secs(8)
         })
     }
 }

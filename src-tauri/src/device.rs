@@ -73,6 +73,11 @@ impl DeviceStore {
         lock.try_lock().map_err(|_| "Device library already open")?;
         let lock = Mutex::new(Some(LibraryLock(lock)));
         let mut db = Connection::open(dir.join("library.sqlite")).map_err(error)?;
+        let _ = db.execute_batch(
+            "PRAGMA journal_mode=WAL;
+ PRAGMA synchronous=NORMAL;
+ PRAGMA busy_timeout=5000;",
+        );
         db.execute_batch(
             "CREATE TABLE IF NOT EXISTS devices(id TEXT PRIMARY KEY, data TEXT NOT NULL);
  CREATE TABLE IF NOT EXISTS events(time TEXT, message TEXT);

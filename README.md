@@ -10,7 +10,7 @@ Built with **Rust**, **Tauri 2**, and **React** — engineered for 60 FPS GPU di
 <p>
   <a href="https://github.com/Showshin/Soalth/releases/latest"><img src="https://img.shields.io/github/v/release/Showshin/Soalth?style=for-the-badge&label=Release&labelColor=18181b&color=e85d3a" alt="Latest Release" /></a>
   <a href="https://github.com/Showshin/Soalth/releases"><img src="https://img.shields.io/github/downloads/Showshin/Soalth/total?style=for-the-badge&label=Downloads&labelColor=18181b&color=27272a" alt="Total Downloads" /></a>
-  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?branch=v1.2.4&style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
+  <a href="https://github.com/Showshin/Soalth/actions/workflows/build.yml"><img src="https://img.shields.io/github/actions/workflow/status/Showshin/Soalth/build.yml?branch=v1.2.5&style=for-the-badge&label=CI%2FCD&labelColor=18181b" alt="CI/CD Build Status" /></a>
 </p>
 
 <p>

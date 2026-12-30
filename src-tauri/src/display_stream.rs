@@ -1,14 +1,14 @@
 use crate::api_server::AppState;
 use crate::device::{error, Res};
-use bytes::{BufMut, Bytes, BytesMut};
+use bytes::{Buf, BufMut, Bytes, BytesMut};
 use rand::Rng;
 use sha1::{Digest, Sha1};
 use std::collections::HashMap;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{BufRead, BufReader, IoSlice, Read, Write};
 use std::net::{SocketAddr, TcpStream};
 use std::path::{Path, PathBuf};
 use std::sync::{
-    atomic::{AtomicBool, AtomicUsize, Ordering},
+    atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering},
     Arc, Mutex, OnceLock,
 };
 use std::time::{Duration, Instant, SystemTime};
@@ -56,6 +56,7 @@ pub struct GrpcEndpoint {
 }
 
 /// Decoded `android.emulation.control.Image` frame from `EmulatorController.streamScreenshot`.
+#[cfg(test)]
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GrpcScreenshotFrame {
     pub width: u32,
@@ -65,6 +66,20 @@ pub struct GrpcScreenshotFrame {
     pub rotation: u32,
     pub timestamp_us: u64,
     pub pixels: Vec<u8>,
+}
+
+/// Zero-copy borrowed view over a decoded `android.emulation.control.Image` protobuf payload.
+struct GrpcImageRef<'a> {
+    width: u32,
+    height: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    format: u32,
+    seq: u32,
+    rotation: u32,
+    #[cfg_attr(not(test), allow(dead_code))]
+    timestamp_us: u64,
+    raw_pixels: &'a [u8],
+    is_rgb888: bool,
 }
 
 /// Active multiplexed HTTP/2 gRPC input route (`EmulatorController.sendTouch` / `sendKey`)
@@ -78,6 +93,7 @@ struct GrpcInputRoute {
     rt_handle: tokio::runtime::Handle,
     phys_w: u32,
     phys_h: u32,
+    consecutive_errs: Arc<AtomicU32>,
 }
 
 /// Active `scrcpy-server` control channel for <3 ms touch, scroll, keycode, and text injection.
@@ -112,11 +128,76 @@ struct H264GopCache {
     frames: Vec<Arc<Vec<u8>>>,
 }
 
+#[derive(Default)]
+struct PacketPool {
+    bufs: Mutex<Vec<Vec<u8>>>,
+}
+
+impl PacketPool {
+    fn new() -> Arc<Self> {
+        Arc::new(Self {
+            bufs: Mutex::new(Vec::with_capacity(4)),
+        })
+    }
+
+    fn take(self: &Arc<Self>, min_cap: usize) -> PooledPacket {
+        let mut data = self
+            .bufs
+            .lock()
+            .ok()
+            .and_then(|mut g| g.pop())
+            .unwrap_or_default();
+        data.clear();
+        if data.capacity() < min_cap {
+            data.reserve(min_cap - data.len());
+        }
+        PooledPacket {
+            data,
+            pool: Some(self.clone()),
+        }
+    }
+}
+
+struct PooledPacket {
+    data: Vec<u8>,
+    pool: Option<Arc<PacketPool>>,
+}
+
+impl PooledPacket {
+    fn unpooled(data: Vec<u8>) -> Self {
+        Self { data, pool: None }
+    }
+}
+
+impl std::ops::Deref for PooledPacket {
+    type Target = [u8];
+
+    fn deref(&self) -> &[u8] {
+        &self.data
+    }
+}
+
+impl Drop for PooledPacket {
+    fn drop(&mut self) {
+        if let Some(pool) = self.pool.take() {
+            let mut buf = std::mem::take(&mut self.data);
+            if buf.capacity() > 0 && buf.capacity() <= 16 * 1024 * 1024 {
+                if let Ok(mut g) = pool.bufs.lock() {
+                    if g.len() < 2 {
+                        buf.clear();
+                        g.push(buf);
+                    }
+                }
+            }
+        }
+    }
+}
+
 enum HubChannel {
     /// Latest-frame watch slot for zero-queue, O(1)-memory RGBA streaming (`SLGR` / `SLTH`).
     /// Eliminates 16-frame queue buildup (267 ms latency spikes) and shares 1 stream across
     /// both the in-app Display tab and the detached Popup Display Window.
-    Latest(watch::Sender<Option<Arc<Vec<u8>>>>),
+    Latest(watch::Sender<Option<Arc<PooledPacket>>>),
     /// Broadcast + GOP cache for H.264 `SLH2` fallback streaming.
     H264 {
         tx: broadcast::Sender<Arc<Vec<u8>>>,
@@ -127,7 +208,8 @@ enum HubChannel {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct HubKey {
     id: String,
-    high_res: bool,
+    /// 0 = compact (<=720 for Grid), 1 = standard (1200 for Tab/Popup), 2 = high-res (2400 for 1:1)
+    tier: u8,
 }
 
 struct DeviceStreamHub {
@@ -181,6 +263,29 @@ static MONKEY_SESSIONS: OnceLock<Mutex<HashMap<String, MonkeySlot>>> = OnceLock:
 static SCRCPY_JAR_CACHE: OnceLock<Mutex<Option<Arc<Vec<u8>>>>> = OnceLock::new();
 static SCRCPY_DOWNLOAD_LOCK: OnceLock<tokio::sync::Mutex<()>> = OnceLock::new();
 static CPU_STAT_PREV: OnceLock<Mutex<HashMap<String, (u64, u64)>>> = OnceLock::new();
+static GRPC_BLACK_SCREEN_IDS: OnceLock<Mutex<std::collections::HashSet<String>>> = OnceLock::new();
+
+fn is_grpc_black_screen(id: &str) -> bool {
+    GRPC_BLACK_SCREEN_IDS
+        .get()
+        .and_then(|m| m.lock().ok())
+        .is_some_and(|g| g.contains(id))
+}
+
+fn mark_grpc_black_screen(id: &str) {
+    let set = GRPC_BLACK_SCREEN_IDS.get_or_init(|| Mutex::new(std::collections::HashSet::new()));
+    if let Ok(mut g) = set.lock() {
+        g.insert(id.to_string());
+    }
+}
+
+fn clear_grpc_black_screen(id: &str) {
+    if let Some(set) = GRPC_BLACK_SCREEN_IDS.get() {
+        if let Ok(mut g) = set.lock() {
+            g.remove(id);
+        }
+    }
+}
 
 fn hubs_map() -> &'static Mutex<HashMap<HubKey, Arc<DeviceStreamHub>>> {
     STREAM_HUBS.get_or_init(|| Mutex::new(HashMap::new()))
@@ -416,6 +521,7 @@ pub fn close_device_session(id: &str) {
             guard.remove(id);
         }
     }
+    clear_grpc_black_screen(id);
 }
 
 /// Close all cached persistent stream hubs and input/control sessions on app shutdown.
@@ -453,6 +559,11 @@ pub fn close_all_sessions() {
                     *s = None;
                 }
             }
+        }
+    }
+    if let Some(set) = GRPC_BLACK_SCREEN_IDS.get() {
+        if let Ok(mut g) = set.lock() {
+            g.clear();
         }
     }
 }
@@ -746,14 +857,29 @@ pub fn scale_to_physical(
 
 /// Validate a Studio input command string before dispatch.
 pub fn validate_input_command(cmd: &str) -> Res<()> {
+    let mut parts = cmd.split_whitespace();
+    let Some(op) = parts.next() else {
+        return Err("Invalid input".into());
+    };
     if !matches!(
-        cmd.split_whitespace().next(),
-        Some("down" | "move" | "up" | "tap" | "swipe" | "scroll" | "keyevent")
+        op,
+        "down" | "move" | "up" | "tap" | "swipe" | "scroll" | "keyevent" | "keycombo"
     ) || !cmd
         .bytes()
         .all(|b| b.is_ascii_alphanumeric() || matches!(b, b' ' | b'_' | b'-' | b'.'))
     {
         return Err("Invalid input".into());
+    }
+    if op == "keycombo" {
+        let Some(_key) = parts.next() else {
+            return Err("Invalid input".into());
+        };
+        let Some(meta) = parts.next() else {
+            return Err("Invalid input".into());
+        };
+        if parts.next().is_some() || meta.parse::<i32>().is_err() {
+            return Err("Invalid input".into());
+        }
     }
     Ok(())
 }
@@ -996,6 +1122,8 @@ async fn try_send_grpc_input(id: &str, emu_port: u16, cmd: &str) -> bool {
                 if r1.is_err() {
                     Some(r1)
                 } else {
+                    // Brief hold prevents 0ms DOWN+UP bursts from being dropped by Android InputDispatcher.
+                    tokio::time::sleep(Duration::from_millis(15)).await;
                     Some(
                         send_grpc_unary(
                             &route.send_req,
@@ -1068,18 +1196,22 @@ async fn try_send_grpc_input(id: &str, emu_port: u16, cmd: &str) -> bool {
                 None
             }
         }
-        ["scroll", x, y, w, h, _hs, vs] => {
-            if let (Ok(px), Ok(py), Ok(sw), Ok(sh), Ok(vscroll)) = (
+        ["scroll", x, y, w, h, hs, vs] => {
+            if let (Ok(px), Ok(py), Ok(sw), Ok(sh), Ok(hscroll), Ok(vscroll)) = (
                 x.parse::<i32>(),
                 y.parse::<i32>(),
                 w.parse::<u32>(),
                 h.parse::<u32>(),
+                hs.parse::<f32>(),
                 vs.parse::<f32>(),
             ) {
                 let (sx, sy) = scale_to_physical(px, py, sw, sh, phys_w, phys_h);
-                let span = ((phys_h.max(600) as f32) * 0.16 * vscroll.clamp(-1.0, 1.0)) as i32;
+                let span_x = ((phys_w.max(360) as f32) * 0.22 * hscroll.clamp(-1.0, 1.0)) as i32;
+                let span_y = ((phys_h.max(600) as f32) * 0.16 * vscroll.clamp(-1.0, 1.0)) as i32;
+                let max_x = phys_w.saturating_sub(16).max(32) as i32;
                 let max_y = phys_h.saturating_sub(16).max(32) as i32;
-                let ey = (sy + span).clamp(16, max_y);
+                let ex = (sx + span_x).clamp(16, max_x);
+                let ey = (sy + span_y).clamp(16, max_y);
                 let steps = 4i32;
                 let mut r = send_grpc_unary(
                     &route.send_req,
@@ -1092,13 +1224,14 @@ async fn try_send_grpc_input(id: &str, emu_port: u16, cmd: &str) -> bool {
                 if r.is_ok() {
                     for i in 1..=steps {
                         tokio::time::sleep(Duration::from_millis(8)).await;
+                        let cx = sx + (ex - sx) * i / steps;
                         let cy = sy + (ey - sy) * i / steps;
                         r = send_grpc_unary(
                             &route.send_req,
                             route.grpc_port,
                             tok,
                             "sendTouch",
-                            encode_grpc_touch_event(sx, cy, true),
+                            encode_grpc_touch_event(cx, cy, true),
                         )
                         .await;
                         if r.is_err() {
@@ -1112,7 +1245,7 @@ async fn try_send_grpc_input(id: &str, emu_port: u16, cmd: &str) -> bool {
                         route.grpc_port,
                         tok,
                         "sendTouch",
-                        encode_grpc_touch_event(sx, ey, false),
+                        encode_grpc_touch_event(ex, ey, false),
                     )
                     .await;
                 }
@@ -1141,17 +1274,30 @@ async fn try_send_grpc_input(id: &str, emu_port: u16, cmd: &str) -> bool {
     };
 
     match res {
-        Some(Ok(())) => true,
-        Some(Err(_)) => {
-            remove_grpc_input_route(id, Some(emu_port));
+        Some(Ok(())) => {
+            route.consecutive_errs.store(0, Ordering::Relaxed);
+            true
+        }
+        Some(Err(e)) => {
+            let errs = route.consecutive_errs.fetch_add(1, Ordering::Relaxed) + 1;
+            let lower = e.to_ascii_lowercase();
+            let fatal_conn = lower.contains("closed")
+                || lower.contains("broken")
+                || lower.contains("reset")
+                || lower.contains("goaway")
+                || lower.contains("connection");
+            if fatal_conn || errs >= 3 {
+                remove_grpc_input_route(id, Some(emu_port));
+            }
             false
         }
         None => false,
     }
 }
 
-/// Decode `android.emulation.control.Image` protobuf payload from `streamScreenshot`.
-pub fn decode_grpc_image(buf: &[u8]) -> Option<GrpcScreenshotFrame> {
+/// Zero-copy protobuf parser for `android.emulation.control.Image` borrowing pixels directly
+/// from the gRPC message buffer (eliminates 150-620 MB/s of intermediate Vec copies).
+fn parse_grpc_image_ref(buf: &[u8]) -> Option<GrpcImageRef<'_>> {
     let mut pos = 0usize;
     let mut fmt = 1u32;
     let mut width = 0u32;
@@ -1169,7 +1315,6 @@ pub fn decode_grpc_image(buf: &[u8]) -> Option<GrpcScreenshotFrame> {
         let wire = (tag & 0x07) as u8;
         match (field, wire) {
             (1, 2) => {
-                // ImageFormat submessage
                 let len = read_varint(buf, &mut pos)? as usize;
                 if pos + len > buf.len() {
                     return None;
@@ -1184,7 +1329,6 @@ pub fn decode_grpc_image(buf: &[u8]) -> Option<GrpcScreenshotFrame> {
                     match (sfield, swire) {
                         (1, 0) => fmt = read_varint(sub, &mut sp)? as u32,
                         (2, 2) => {
-                            // Rotation submessage (field 1 = SkinRotation enum)
                             let rlen = read_varint(sub, &mut sp)? as usize;
                             if sp + rlen > sub.len() {
                                 return None;
@@ -1231,39 +1375,89 @@ pub fn decode_grpc_image(buf: &[u8]) -> Option<GrpcScreenshotFrame> {
         return None;
     }
 
-    // RGBA8888 (1) is direct top-down 4 bytes/pixel; RGB888 (2) expands cleanly to RGBA8888.
     let expected_rgba = (w as usize).checked_mul(h as usize)?.checked_mul(4)?;
     let expected_rgb = (w as usize).checked_mul(h as usize)?.checked_mul(3)?;
-    let pixels = if fmt == 1 && raw.len() == expected_rgba {
-        raw.to_vec()
+    let is_rgb888 = if fmt == 1 && raw.len() == expected_rgba {
+        false
     } else if fmt == 2 && raw.len() == expected_rgb {
-        let mut out = Vec::with_capacity(expected_rgba);
-        for rgb in raw.as_chunks::<3>().0 {
-            out.push(rgb[0]);
-            out.push(rgb[1]);
-            out.push(rgb[2]);
-            out.push(255);
-        }
-        out
+        true
     } else if raw.len() == expected_rgba {
-        raw.to_vec()
+        false
     } else {
         return None;
     };
 
-    Some(GrpcScreenshotFrame {
+    Some(GrpcImageRef {
         width: w,
         height: h,
         format: fmt,
         seq,
         rotation,
         timestamp_us,
+        raw_pixels: raw,
+        is_rgb888,
+    })
+}
+
+/// Decode `android.emulation.control.Image` protobuf payload from `streamScreenshot`.
+#[cfg(test)]
+pub fn decode_grpc_image(buf: &[u8]) -> Option<GrpcScreenshotFrame> {
+    let img = parse_grpc_image_ref(buf)?;
+    let pixels = if img.is_rgb888 {
+        let mut out = Vec::with_capacity((img.width as usize) * (img.height as usize) * 4);
+        for rgb in img.raw_pixels.as_chunks::<3>().0 {
+            out.push(rgb[0]);
+            out.push(rgb[1]);
+            out.push(rgb[2]);
+            out.push(255);
+        }
+        out
+    } else {
+        img.raw_pixels.to_vec()
+    };
+
+    Some(GrpcScreenshotFrame {
+        width: img.width,
+        height: img.height,
+        format: img.format,
+        seq: img.seq,
+        rotation: img.rotation,
+        timestamp_us: img.timestamp_us,
         pixels,
     })
 }
 
+/// Encode a zero-copy `GrpcImageRef` directly into a pooled `SLGR` wire packet (zero page faults).
+fn encode_grpc_image_ref_packet(
+    nat_w: u32,
+    nat_h: u32,
+    img: &GrpcImageRef<'_>,
+    pool: &Arc<PacketPool>,
+) -> PooledPacket {
+    let rgba_len = (img.width as usize) * (img.height as usize) * 4;
+    let mut pkt = pool.take(24 + rgba_len);
+    pkt.data.extend_from_slice(GRPC_FRAME_MAGIC);
+    pkt.data.extend_from_slice(&nat_w.to_le_bytes());
+    pkt.data.extend_from_slice(&nat_h.to_le_bytes());
+    pkt.data.extend_from_slice(&img.width.to_le_bytes());
+    pkt.data.extend_from_slice(&img.height.to_le_bytes());
+    pkt.data.extend_from_slice(&(rgba_len as u32).to_le_bytes());
+    if img.is_rgb888 {
+        for rgb in img.raw_pixels.as_chunks::<3>().0 {
+            pkt.data.push(rgb[0]);
+            pkt.data.push(rgb[1]);
+            pkt.data.push(rgb[2]);
+            pkt.data.push(255);
+        }
+    } else {
+        pkt.data.extend_from_slice(img.raw_pixels);
+    }
+    pkt
+}
+
 /// Encode a Host GPU gRPC `RGBA8888` frame into an `SLGR` wire packet:
 /// `[SLGR][nat_w:u32][nat_h:u32][disp_w:u32][disp_h:u32][payload_len:u32][rgba...]`
+#[cfg(test)]
 pub fn encode_grpc_frame_packet(
     nat_w: u32,
     nat_h: u32,
@@ -1310,8 +1504,8 @@ async fn connect_emulator_grpc_stream(
 
     let mut builder = h2::client::Builder::new();
     builder
-        .initial_window_size(16 * 1024 * 1024)
-        .initial_connection_window_size(32 * 1024 * 1024)
+        .initial_window_size(4 * 1024 * 1024)
+        .initial_connection_window_size(8 * 1024 * 1024)
         .max_frame_size(64 * 1024);
     let (send_req, conn) = builder.handshake(tcp).await.map_err(error)?;
     let conn_task = tokio::spawn(async move {
@@ -1384,10 +1578,30 @@ fn adb_send_cmd(stream: &mut TcpStream, cmd: &str) -> Res<()> {
     Err(format!("ADB protocol error ({cmd}): {msg}"))
 }
 
+fn connect_adb_server(timeout: Duration) -> Res<TcpStream> {
+    let mut last_err = String::new();
+    for addr in [
+        SocketAddr::from(ADB_SERVER_ADDR),
+        SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], ADB_SERVER_ADDR.1)),
+    ] {
+        match TcpStream::connect_timeout(&addr, timeout) {
+            Ok(stream) => {
+                let _ = stream.set_nodelay(true);
+                return Ok(stream);
+            }
+            Err(e) => last_err = e.to_string(),
+        }
+    }
+    Err(format!("ADB server unreachable: {last_err}"))
+}
+
+#[cfg_attr(test, allow(dead_code))]
+pub fn is_adb_server_listening() -> bool {
+    connect_adb_server(Duration::from_millis(80)).is_ok()
+}
+
 fn adb_connect_transport(emu_port: u16, timeout: Duration) -> Res<TcpStream> {
-    let addr = SocketAddr::from(ADB_SERVER_ADDR);
-    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).map_err(error)?;
-    let _ = stream.set_nodelay(true);
+    let mut stream = connect_adb_server(Duration::from_millis(500))?;
     let _ = stream.set_read_timeout(Some(timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
     adb_send_cmd(&mut stream, &format!("host:transport:emulator-{emu_port}"))?;
@@ -1398,19 +1612,67 @@ fn adb_shell_quick(emu_port: u16, cmd: &str, timeout: Duration) -> Res<String> {
     let mut stream = adb_connect_transport(emu_port, timeout)?;
     adb_send_cmd(&mut stream, &format!("shell:{cmd}"))?;
     let mut out = Vec::with_capacity(4096);
-    let _ = stream.read_to_end(&mut out);
+    stream.read_to_end(&mut out).map_err(error)?;
     Ok(String::from_utf8_lossy(&out).into_owned())
 }
 
-/// Read guest CPU% and RAM usage in one zero-spawn ADB TCP call (`/proc/stat` + `/proc/meminfo`),
-/// avoiding `dumpsys cpuinfo` which stalls `system_server` every few seconds.
-pub fn read_fast_stats(id: &str, emu_port: u16) -> Res<(Option<f64>, u64, u64)> {
-    let raw = adb_shell_quick(
+/// Query `adb devices` directly over ADB server TCP (`127.0.0.1:5037`, zero subprocess spawns).
+#[cfg_attr(test, allow(dead_code))]
+pub fn adb_host_devices_fast() -> Res<String> {
+    let mut stream = connect_adb_server(Duration::from_millis(300))?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    adb_send_cmd(&mut stream, "host:devices")?;
+    let mut len_hex = [0u8; 4];
+    stream.read_exact(&mut len_hex).map_err(error)?;
+    let len = usize::from_str_radix(&String::from_utf8_lossy(&len_hex), 16).map_err(error)?;
+    let mut buf = vec![0u8; len.min(256 * 1024)];
+    stream.read_exact(&mut buf).map_err(error)?;
+    Ok(String::from_utf8_lossy(&buf).into_owned())
+}
+
+/// Read a single Android system property (`getprop <prop>`) over direct ADB TCP (zero spawns).
+#[cfg_attr(test, allow(dead_code))]
+pub fn adb_getprop_fast(emu_port: u16, prop: &str) -> Res<String> {
+    let out = adb_shell_quick(emu_port, &format!("getprop {prop}"), Duration::from_secs(2))?;
+    Ok(out.trim().to_string())
+}
+
+/// Ask Android to drop idle background caches & empty cached processes over direct ADB TCP
+/// (zero subprocess spawns, frees ~200–600 MB of unused guest memory without touching foreground apps).
+#[cfg_attr(test, allow(dead_code))]
+pub fn trim_guest_memory_fast(emu_port: u16) {
+    let _ = adb_shell_quick(
         emu_port,
-        "head -n 1 /proc/stat; echo ---; cat /proc/meminfo",
-        Duration::from_secs(2),
-    )?;
-    let (stat_part, mem_part) = raw.split_once("---").unwrap_or(("", &raw));
+        "pm trim-caches 256M >/dev/null 2>&1; am kill-all >/dev/null 2>&1",
+        Duration::from_secs(3),
+    );
+}
+
+/// Fast O(1) sampled check (~64 pixels, <1 us) to detect solid-black gRPC frames
+/// (common when `-qt-hide-window -gpu host` fails to expose a Host GPU framebuffer on Windows).
+fn is_frame_all_black(img: &GrpcImageRef<'_>) -> bool {
+    let bpp = if img.is_rgb888 { 3 } else { 4 };
+    let total_px = img.raw_pixels.len() / bpp;
+    if total_px == 0 {
+        return true;
+    }
+    let step = (total_px / 64).max(1);
+    let mut idx = 0usize;
+    while idx < total_px {
+        let off = idx * bpp;
+        if img.raw_pixels[off] != 0 || img.raw_pixels[off + 1] != 0 || img.raw_pixels[off + 2] != 0
+        {
+            return false;
+        }
+        idx += step;
+    }
+    true
+}
+
+/// Parse combined `/proc/stat` + `/proc/meminfo` output (separated by `---`) into `(cpu%, ram_mb, total_mb)`.
+pub fn parse_proc_stats(id: &str, raw: &str) -> Res<(Option<f64>, u64, u64)> {
+    let (stat_part, mem_part) = raw.split_once("---").unwrap_or(("", raw));
     let mut cpu_pct: Option<f64> = None;
 
     if let Some(line) = stat_part.lines().find(|l| l.starts_with("cpu ")) {
@@ -1449,6 +1711,17 @@ pub fn read_fast_stats(id: &str, emu_port: u16) -> Res<(Option<f64>, u64, u64)> 
         return Err("Empty /proc/meminfo".into());
     }
     Ok((cpu_pct, total.saturating_sub(avail) / 1024, total / 1024))
+}
+
+/// Read guest CPU% and RAM usage in one zero-spawn ADB TCP call (`/proc/stat` + `/proc/meminfo`),
+/// avoiding `dumpsys cpuinfo` which stalls `system_server` every few seconds.
+pub fn read_fast_stats(id: &str, emu_port: u16) -> Res<(Option<f64>, u64, u64)> {
+    let raw = adb_shell_quick(
+        emu_port,
+        "head -n 1 /proc/stat; echo ---; cat /proc/meminfo",
+        Duration::from_secs(2),
+    )?;
+    parse_proc_stats(id, &raw)
 }
 
 /// Query native Android display pixel dimensions (`wm size`) once over direct ADB TCP.
@@ -1530,6 +1803,22 @@ fn ensure_scrcpy_jar_pushed(emu_port: u16, jar_bytes: Option<&[u8]>) -> Res<()> 
     Ok(())
 }
 
+/// Drain incoming device messages (clipboard/ACKs) from a `scrcpy-server` control socket
+/// so the Android-side control thread never blocks on a full TCP receive buffer.
+fn spawn_scrcpy_ctrl_drain(ctrl_stream: &TcpStream) {
+    if let Ok(mut reader) = ctrl_stream.try_clone() {
+        let _ = reader.set_read_timeout(None);
+        std::thread::spawn(move || {
+            let mut sink = [0u8; 4096];
+            while let Ok(n) = reader.read(&mut sink) {
+                if n == 0 {
+                    break;
+                }
+            }
+        });
+    }
+}
+
 /// Start a zero-CPU control-only `scrcpy-server v5.2` session (`video=false control=true`)
 /// so touch, native scroll, keyboard, and Unicode/Vietnamese clipboard paste stay <2 ms
 /// while the Host GPU gRPC stream handles 60 FPS video with zero guest CPU encoding!
@@ -1582,6 +1871,7 @@ fn start_scrcpy_control_only(
     let ctrl_stream = ctrl_opt.ok_or(last_err)?;
     let _ = ctrl_stream.set_nodelay(true);
     let _ = ctrl_stream.set_write_timeout(Some(Duration::from_secs(2)));
+    spawn_scrcpy_ctrl_drain(&ctrl_stream);
 
     let slot = scrcpy_ctrl_slot(id);
     if let Ok(mut guard) = slot.lock() {
@@ -1672,6 +1962,7 @@ impl ScrcpySession {
         adb_send_cmd(&mut ctrl_stream, &format!("localabstract:{socket_name}"))?;
         let _ = ctrl_stream.set_nodelay(true);
         let _ = ctrl_stream.set_write_timeout(Some(Duration::from_secs(2)));
+        spawn_scrcpy_ctrl_drain(&ctrl_stream);
 
         // scrcpy v5.2 video stream header:
         // 1) 4-byte codec_id ("h264" = 0x68323634)
@@ -1911,18 +2202,26 @@ pub fn encode_scrcpy_scroll(
     buf
 }
 
-/// Encode a `scrcpy` key press (DOWN + UP = 28 bytes, big-endian).
-pub fn encode_scrcpy_key_press(keycode: i32) -> [u8; 28] {
+/// Encode a `scrcpy` key press with Android `metaState` (DOWN + UP = 28 bytes, big-endian).
+/// For example `metaState = 0x1000` (`META_CTRL_ON`) enables native `Ctrl+A`, `Ctrl+C`, `Ctrl+X`, `Ctrl+Z`.
+pub fn encode_scrcpy_key_press_with_meta(keycode: i32, metastate: i32) -> [u8; 28] {
     let mut buf = [0u8; 28];
-    // ACTION_DOWN (0)
+    // ACTION_DOWN (0): [type:1][action:1][keycode:4 BE][repeat:4 BE][metastate:4 BE]
     buf[0] = SCRCPY_MSG_INJECT_KEYCODE;
     buf[1] = 0;
     buf[2..6].copy_from_slice(&keycode.to_be_bytes());
+    buf[10..14].copy_from_slice(&metastate.to_be_bytes());
     // ACTION_UP (1)
     buf[14] = SCRCPY_MSG_INJECT_KEYCODE;
     buf[15] = 1;
     buf[16..20].copy_from_slice(&keycode.to_be_bytes());
+    buf[24..28].copy_from_slice(&metastate.to_be_bytes());
     buf
+}
+
+/// Encode a `scrcpy` key press (DOWN + UP = 28 bytes, big-endian).
+pub fn encode_scrcpy_key_press(keycode: i32) -> [u8; 28] {
+    encode_scrcpy_key_press_with_meta(keycode, 0)
 }
 
 /// Encode a `scrcpy` `TYPE_INJECT_TEXT` message (UTF-8 ASCII fast typing).
@@ -1962,6 +2261,11 @@ pub fn android_keycode_id(key: &str) -> Option<i32> {
         "KEYCODE_VOLUME_UP" => Some(24),
         "KEYCODE_VOLUME_DOWN" => Some(25),
         "KEYCODE_POWER" => Some(26),
+        "KEYCODE_A" => Some(29),
+        "KEYCODE_C" => Some(31),
+        "KEYCODE_V" => Some(50),
+        "KEYCODE_X" => Some(52),
+        "KEYCODE_Z" => Some(54),
         "KEYCODE_TAB" => Some(61),
         "KEYCODE_SPACE" => Some(62),
         "KEYCODE_ENTER" => Some(66),
@@ -1973,6 +2277,9 @@ pub fn android_keycode_id(key: &str) -> Option<i32> {
         "KEYCODE_MOVE_END" => Some(123),
         "KEYCODE_VOLUME_MUTE" => Some(164),
         "KEYCODE_APP_SWITCH" => Some(187),
+        "KEYCODE_CUT" => Some(277),
+        "KEYCODE_COPY" => Some(278),
+        "KEYCODE_PASTE" => Some(279),
         _ => None,
     }
 }
@@ -2171,6 +2478,13 @@ fn try_send_scrcpy_input(id: &str, emu_port: u16, parts: &[&str]) -> bool {
         }
         ["keyevent", key] => android_keycode_id(key)
             .is_some_and(|kc| try_send_scrcpy_bytes(id, emu_port, &encode_scrcpy_key_press(kc))),
+        ["keycombo", key, meta] => {
+            if let (Some(kc), Ok(ms)) = (android_keycode_id(key), meta.parse::<i32>()) {
+                try_send_scrcpy_bytes(id, emu_port, &encode_scrcpy_key_press_with_meta(kc, ms))
+            } else {
+                false
+            }
+        }
         _ => false,
     }
 }
@@ -2261,6 +2575,14 @@ fn send_fast_input_fallbacks(
     // 4. Fallback: direct ADB TCP `shell:input ...` (zero adb.exe spawn overhead, scaled to physical).
     let fallback_owned: String = match parts.as_slice() {
         ["down" | "move" | "scroll", ..] => return Ok("adb"),
+        ["keycombo", key, _meta] => match *key {
+            "KEYCODE_C" | "31" => "keyevent KEYCODE_COPY".into(),
+            "KEYCODE_X" | "52" => "keyevent KEYCODE_CUT".into(),
+            "KEYCODE_V" | "50" => "keyevent KEYCODE_PASTE".into(),
+            "KEYCODE_A" | "29" => "keycombination 113 29".into(),
+            "KEYCODE_Z" | "54" => "keycombination 113 54".into(),
+            _ => return Ok("adb"),
+        },
         ["up", x, y, w, h, ax, ay] => {
             let sw = w.parse::<u32>().unwrap_or(0);
             let sh = h.parse::<u32>().unwrap_or(0);
@@ -2561,9 +2883,16 @@ async fn get_or_start_hub(
     codec_pref: &str,
     max_dim: u32,
 ) -> Option<(Arc<DeviceStreamHub>, HubSubGuard)> {
+    let tier = if max_dim >= 1800 {
+        2
+    } else if max_dim <= 720 {
+        0
+    } else {
+        1
+    };
     let key = HubKey {
         id: id.to_string(),
-        high_res: max_dim >= 1800,
+        tier,
     };
 
     // Fast path: reuse live hub for this device (Display Tab + Popup share 1 upstream stream!).
@@ -2593,20 +2922,24 @@ async fn get_or_start_hub(
         }
     }
 
-    let target_dim = if key.high_res {
-        max_dim.clamp(1800, 2400)
-    } else {
-        1200
+    let target_dim = match key.tier {
+        0 => max_dim.clamp(480, 720),
+        2 => max_dim.clamp(1800, 2400),
+        _ => max_dim.clamp(720, 1200),
     };
 
     // Engine 1 (Primary): Native Android Emulator Host GPU gRPC `streamScreenshot` (true 60 FPS,
     // zero guest CPU encoding, zero H.264 stutter, zero 16-frame queue buildup).
-    if codec_pref != "raw" {
-        if let Some(ep) = discover_emulator_grpc(emu_port) {
+    if codec_pref != "raw" && !is_grpc_black_screen(id) {
+        let ep_opt = tokio::task::spawn_blocking(move || discover_emulator_grpc(emu_port))
+            .await
+            .ok()
+            .flatten();
+        if let Some(ep) = ep_opt {
             if let Ok((recv_stream, conn_task, keep_req)) =
                 connect_emulator_grpc_stream(&ep, target_dim).await
             {
-                let (tx, _) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+                let (tx, _) = watch::channel::<Option<Arc<PooledPacket>>>(None);
                 let hub = Arc::new(DeviceStreamHub {
                     key: key.clone(),
                     emu_port,
@@ -2624,7 +2957,13 @@ async fn get_or_start_hub(
 
                 // Read physical AVD LCD dimensions from config.ini in <0.1 ms so the VERY FIRST
                 // frame and VERY FIRST touch event use exact physical coordinates (zero ADB wait!).
-                let initial_lcd = read_avd_lcd_size(&state.device_store.devices_dir, id);
+                let dev_dir = state.device_store.devices_dir.clone();
+                let id_lcd = id.to_string();
+                let initial_lcd =
+                    tokio::task::spawn_blocking(move || read_avd_lcd_size(&dev_dir, &id_lcd))
+                        .await
+                        .ok()
+                        .flatten();
                 let (init_w, init_h) = initial_lcd.unwrap_or((0, 0));
                 set_grpc_input_route(
                     id,
@@ -2636,6 +2975,7 @@ async fn get_or_start_hub(
                         rt_handle: tokio::runtime::Handle::current(),
                         phys_w: init_w,
                         phys_h: init_h,
+                        consecutive_errs: Arc::new(AtomicU32::new(0)),
                     },
                 );
 
@@ -2698,7 +3038,11 @@ async fn get_or_start_hub(
         .await;
 
         if let Ok(Ok(session)) = session_res {
-            if let Some((pw, ph)) = read_avd_lcd_size(&state.device_store.devices_dir, id) {
+            let dev_dir = state.device_store.devices_dir.clone();
+            let id_lcd = id.to_string();
+            if let Ok(Some((pw, ph))) =
+                tokio::task::spawn_blocking(move || read_avd_lcd_size(&dev_dir, &id_lcd)).await
+            {
                 let is_land = session.video_w > session.video_h;
                 let base_land = pw > ph;
                 let (nw, nh) = if is_land == base_land {
@@ -2740,7 +3084,7 @@ async fn get_or_start_hub(
     }
 
     // Engine 3 (Final Fallback): Single shared direct-ADB raw RGBA framebuffer pump (`SLTH`).
-    let (tx, _) = watch::channel::<Option<Arc<Vec<u8>>>>(None);
+    let (tx, _) = watch::channel::<Option<Arc<PooledPacket>>>(None);
     let hub = Arc::new(DeviceStreamHub {
         key: key.clone(),
         emu_port,
@@ -2771,7 +3115,7 @@ async fn run_grpc_hub_pump(
     emu_port: u16,
     initial_lcd: Option<(u32, u32)>,
     hub: Arc<DeviceStreamHub>,
-    tx: watch::Sender<Option<Arc<Vec<u8>>>>,
+    tx: watch::Sender<Option<Arc<PooledPacket>>>,
     mut recv_stream: h2::RecvStream,
     conn_task: tokio::task::JoinHandle<()>,
     _keep_req: h2::client::SendRequest<Bytes>,
@@ -2790,84 +3134,162 @@ async fn run_grpc_hub_pump(
         }
     });
 
-    let mut acc = BytesMut::with_capacity(4 * 1024 * 1024);
+    // Reusable 2 MiB accumulation buffer + 2-slot pooled packet allocator: keeps pre-faulted
+    // memory warm across 60 FPS frames while staying lean in RAM.
+    let mut acc = BytesMut::with_capacity(2 * 1024 * 1024);
+    let pool = PacketPool::new();
     let mut last_dims = (0u32, 0u32);
+    let mut last_seq = 0u32;
+    let mut last_state_check = Instant::now();
+    let mut unreleased_cap = 0usize;
+    let pump_started = Instant::now();
+    let mut non_black_seen = false;
+    let mut black_streak = 0u32;
+    let idle_sleep = tokio::time::sleep(Duration::from_secs(2));
+    tokio::pin!(idle_sleep);
 
     while !hub.stopped.load(Ordering::SeqCst) && !state.emulator_store.is_shutting_down() {
-        if let Some(cur) = state.device_store.get(&id) {
-            if cur.status != "running" || cur.port != emu_port {
+        // Check SQLite device status at most once per second (instead of ~2,400 times/sec per 64KB
+        // HTTP/2 chunk!) because `close_device_session` already notifies `hub.cancel` immediately.
+        if last_state_check.elapsed() >= Duration::from_secs(1) {
+            last_state_check = Instant::now();
+            let store = state.device_store.clone();
+            let id_chk = id.clone();
+            let still_running = tokio::task::spawn_blocking(move || {
+                store
+                    .get(&id_chk)
+                    .is_some_and(|cur| cur.status == "running" && cur.port == emu_port)
+            })
+            .await
+            .unwrap_or(false);
+            if !still_running {
                 break;
             }
-        } else {
-            break;
         }
 
         let next_chunk = tokio::select! {
+            biased;
             _ = hub.cancel.notified() => break,
-            chunk = tokio::time::timeout(Duration::from_secs(2), recv_stream.data()) => chunk,
+            chunk = recv_stream.data() => Ok(chunk),
+            _ = &mut idle_sleep => Err(()),
         };
 
         match next_chunk {
             Ok(Some(Ok(chunk))) => {
-                let len = chunk.len();
-                let _ = recv_stream.flow_control().release_capacity(len);
+                unreleased_cap += chunk.len();
+                if unreleased_cap >= 512 * 1024 {
+                    let _ = recv_stream.flow_control().release_capacity(unreleased_cap);
+                    unreleased_cap = 0;
+                }
                 acc.put_slice(&chunk);
 
-                // Drain all complete gRPC messages in `acc`; publish the newest frame so bursts
-                // never accumulate multi-frame latency.
-                let mut latest_frame: Option<GrpcScreenshotFrame> = None;
-                while acc.len() >= 5 {
-                    let compressed = acc[0];
-                    let msg_len = u32::from_be_bytes([acc[1], acc[2], acc[3], acc[4]]) as usize;
+                // Scan complete gRPC frames in-place without splitting or allocating; only parse
+                // and encode the single newest complete message in this burst.
+                let mut cursor = 0usize;
+                let mut latest_range: Option<(usize, usize)> = None;
+                let mut protocol_err = false;
+                while acc.len().saturating_sub(cursor) >= 5 {
+                    let compressed = acc[cursor];
+                    let msg_len = u32::from_be_bytes([
+                        acc[cursor + 1],
+                        acc[cursor + 2],
+                        acc[cursor + 3],
+                        acc[cursor + 4],
+                    ]) as usize;
                     if msg_len > 64 * 1024 * 1024 {
-                        hub.shutdown();
+                        protocol_err = true;
                         break;
                     }
-                    if acc.len() < 5 + msg_len {
+                    let total = 5 + msg_len;
+                    if acc.len().saturating_sub(cursor) < total {
                         break;
                     }
-                    let msg = acc.split_to(5 + msg_len);
                     if compressed == 0 {
-                        if let Some(frame) = decode_grpc_image(&msg[5..]) {
-                            latest_frame = Some(frame);
+                        latest_range = Some((cursor + 5, cursor + total));
+                    }
+                    cursor += total;
+                }
+                if protocol_err {
+                    hub.shutdown();
+                    break;
+                }
+
+                if let Some((start, end)) = latest_range {
+                    idle_sleep
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + Duration::from_secs(2));
+                    if unreleased_cap > 0 {
+                        let _ = recv_stream.flow_control().release_capacity(unreleased_cap);
+                        unreleased_cap = 0;
+                    }
+                    if let Some(img) = parse_grpc_image_ref(&acc[start..end]) {
+                        if !non_black_seen {
+                            if is_frame_all_black(&img) {
+                                black_streak = black_streak.saturating_add(1);
+                                // If Host GPU gRPC yields only black frames for >3.5s, switch this
+                                // session to scrcpy H.264 / SLTH instead of trapping the user on black.
+                                if black_streak >= 15
+                                    && pump_started.elapsed() >= Duration::from_millis(3500)
+                                {
+                                    mark_grpc_black_screen(&id);
+                                    break;
+                                }
+                            } else {
+                                non_black_seen = true;
+                                black_streak = 0;
+                            }
+                        }
+                        // Skip duplicate static frames when the emulator reports a nonzero sequence ID.
+                        if img.seq == 0 || img.seq != last_seq {
+                            last_seq = img.seq;
+                            let native_opt = base_native.lock().ok().and_then(|g| *g);
+                            let (nat_w, nat_h) = match native_opt {
+                                Some((bw, bh)) => {
+                                    let is_land = img.width > img.height
+                                        || img.rotation == 1
+                                        || img.rotation == 3;
+                                    let base_land = bw > bh;
+                                    if is_land == base_land {
+                                        (bw, bh)
+                                    } else {
+                                        (bh, bw)
+                                    }
+                                }
+                                None => (img.width, img.height),
+                            };
+                            if last_dims != (nat_w, nat_h) {
+                                last_dims = (nat_w, nat_h);
+                                update_grpc_input_dims(&id, emu_port, nat_w, nat_h);
+                                update_scrcpy_ctrl_dims(&id, nat_w, nat_h);
+                            }
+                            let pkt = encode_grpc_image_ref_packet(nat_w, nat_h, &img, &pool);
+                            let _ = tx.send(Some(Arc::new(pkt)));
                         }
                     }
                 }
 
-                if let Some(frame) = latest_frame {
-                    let native_opt = base_native.lock().ok().and_then(|g| *g);
-                    let (nat_w, nat_h) = match native_opt {
-                        Some((bw, bh)) => {
-                            let is_land = frame.width > frame.height
-                                || frame.rotation == 1
-                                || frame.rotation == 3;
-                            let base_land = bw > bh;
-                            if is_land == base_land {
-                                (bw, bh)
-                            } else {
-                                (bh, bw)
-                            }
-                        }
-                        None => (frame.width, frame.height),
-                    };
-                    if last_dims != (nat_w, nat_h) {
-                        last_dims = (nat_w, nat_h);
-                        update_grpc_input_dims(&id, emu_port, nat_w, nat_h);
-                        update_scrcpy_ctrl_dims(&id, nat_w, nat_h);
-                    }
-                    let pkt = encode_grpc_frame_packet(
-                        nat_w,
-                        nat_h,
-                        frame.width,
-                        frame.height,
-                        &frame.pixels,
-                    );
-                    let _ = tx.send(Some(Arc::new(pkt)));
+                if cursor > 0 {
+                    acc.advance(cursor);
                 }
             }
             Ok(Some(Err(_))) | Ok(None) => break,
-            Err(_) => {
+            Err(()) => {
+                // If gRPC delivered only black frames and then went idle for >3.5s, fall back to H.264/SLTH.
+                if !non_black_seen
+                    && black_streak > 0
+                    && pump_started.elapsed() >= Duration::from_millis(3500)
+                {
+                    mark_grpc_black_screen(&id);
+                    break;
+                }
                 // Static screen timeout (2s without new frame): keep stream alive & check state.
+                idle_sleep
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + Duration::from_secs(2));
+                if unreleased_cap > 0 {
+                    let _ = recv_stream.flow_control().release_capacity(unreleased_cap);
+                    unreleased_cap = 0;
+                }
                 continue;
             }
         }
@@ -2889,13 +3311,17 @@ fn run_scrcpy_h264_hub_pump(
 ) {
     let base_lcd = read_avd_lcd_size(&state.device_store.devices_dir, &id);
     let mut frame_hdr = [0u8; 12];
+    let mut last_state_check = Instant::now();
     while !hub.stopped.load(Ordering::SeqCst) && !state.emulator_store.is_shutting_down() {
-        if let Some(cur) = state.device_store.get(&id) {
-            if cur.status != "running" || cur.port != hub.emu_port {
+        if last_state_check.elapsed() >= Duration::from_secs(1) {
+            last_state_check = Instant::now();
+            if let Some(cur) = state.device_store.get(&id) {
+                if cur.status != "running" || cur.port != hub.emu_port {
+                    break;
+                }
+            } else {
                 break;
             }
-        } else {
-            break;
         }
         match sess.video_stream.read_exact(&mut frame_hdr) {
             Ok(()) => {
@@ -2972,17 +3398,27 @@ async fn run_raw_fallback_hub_pump(
     emu_port: u16,
     max_dim: u32,
     hub: Arc<DeviceStreamHub>,
-    tx: watch::Sender<Option<Arc<Vec<u8>>>>,
+    tx: watch::Sender<Option<Arc<PooledPacket>>>,
 ) {
     let mut consecutive_errors = 0u32;
     let mut last_dims = (0u32, 0u32);
+    let mut last_state_check = Instant::now() - Duration::from_secs(2);
     while !hub.stopped.load(Ordering::SeqCst) && !state.emulator_store.is_shutting_down() {
         let t0 = Instant::now();
-        let Some(cur) = state.device_store.get(&id) else {
-            break;
-        };
-        if cur.status != "running" || cur.port != emu_port {
-            break;
+        if last_state_check.elapsed() >= Duration::from_secs(1) {
+            last_state_check = Instant::now();
+            let store = state.device_store.clone();
+            let id_chk = id.clone();
+            let still_running = tokio::task::spawn_blocking(move || {
+                store
+                    .get(&id_chk)
+                    .is_some_and(|cur| cur.status == "running" && cur.port == emu_port)
+            })
+            .await
+            .unwrap_or(false);
+            if !still_running {
+                break;
+            }
         }
         let captured =
             tokio::task::spawn_blocking(move || capture_raw_frame(emu_port, max_dim)).await;
@@ -2993,7 +3429,7 @@ async fn run_raw_fallback_hub_pump(
                     last_dims = (frame.nat_w, frame.nat_h);
                     set_active_device_dims(&id, emu_port, frame.nat_w, frame.nat_h);
                 }
-                let pkt = Arc::new(encode_frame_packet(&frame));
+                let pkt = Arc::new(PooledPacket::unpooled(encode_frame_packet(&frame)));
                 let _ = tx.send(Some(pkt));
             }
             _ => {
@@ -3049,8 +3485,11 @@ pub fn ensure_stream_server(state: Arc<AppState>) -> Res<(String, String)> {
     let state_bg = shared_state.clone();
 
     std::thread::spawn(move || {
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get().clamp(2, 4))
+            .unwrap_or(4);
         let Ok(rt) = tokio::runtime::Builder::new_multi_thread()
-            .worker_threads(2)
+            .worker_threads(workers)
             .enable_all()
             .build()
         else {
@@ -3107,10 +3546,31 @@ fn parse_query_param<'a>(query: &'a str, key: &str) -> Option<&'a str> {
 
 async fn write_chunk(socket: &mut TokioTcpStream, data: &[u8]) -> std::io::Result<()> {
     let header = format!("{:x}\r\n", data.len());
-    socket.write_all(header.as_bytes()).await?;
-    socket.write_all(data).await?;
-    socket.write_all(b"\r\n").await?;
-    socket.flush().await
+    let h_bytes = header.as_bytes();
+    let tail = b"\r\n";
+    let total = h_bytes.len() + data.len() + tail.len();
+    let mut written = 0usize;
+    while written < total {
+        let h_off = written.min(h_bytes.len());
+        let d_off = written.saturating_sub(h_bytes.len()).min(data.len());
+        let t_off = written
+            .saturating_sub(h_bytes.len() + data.len())
+            .min(tail.len());
+        let slices = [
+            IoSlice::new(&h_bytes[h_off..]),
+            IoSlice::new(&data[d_off..]),
+            IoSlice::new(&tail[t_off..]),
+        ];
+        let n = socket.write_vectored(&slices).await?;
+        if n == 0 {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::WriteZero,
+                "failed to write stream chunk",
+            ));
+        }
+        written += n;
+    }
+    Ok(())
 }
 
 struct ParsedHttpReq {
@@ -3205,22 +3665,29 @@ async fn write_simple_resp(
         "HTTP/1.1 {status}\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Methods: GET, POST, OPTIONS\r\nAccess-Control-Allow-Headers: *\r\n{extra}Content-Length: {}\r\nConnection: {conn}\r\n\r\n{body}",
         body.len()
     );
-    socket.write_all(resp.as_bytes()).await?;
-    socket.flush().await
+    socket.write_all(resp.as_bytes()).await
 }
 
-fn resolve_running_port(state: &Arc<AppState>, id: &str) -> Option<u16> {
+async fn resolve_running_port_async(state: &Arc<AppState>, id: &str) -> Option<u16> {
     if let Some(p) = cached_device_port(id) {
         return Some(p);
     }
-    let dev = state.device(id).ok()?;
-    if dev.status == "running" && dev.port > 0 {
-        let (pw, ph) = read_avd_lcd_size(&state.device_store.devices_dir, id).unwrap_or((0, 0));
-        set_active_device_dims(id, dev.port, pw, ph);
-        Some(dev.port)
-    } else {
-        None
-    }
+    let st = state.clone();
+    let id_owned = id.to_string();
+    tokio::task::spawn_blocking(move || {
+        let dev = st.device(&id_owned).ok()?;
+        if dev.status == "running" && dev.port > 0 {
+            let (pw, ph) =
+                read_avd_lcd_size(&st.device_store.devices_dir, &id_owned).unwrap_or((0, 0));
+            set_active_device_dims(&id_owned, dev.port, pw, ph);
+            Some(dev.port)
+        } else {
+            None
+        }
+    })
+    .await
+    .ok()
+    .flatten()
 }
 
 async fn handle_http_stream(
@@ -3274,7 +3741,7 @@ async fn handle_http_stream(
                         req.keep_alive,
                     )
                     .await?;
-                } else if let Some(emu_port) = resolve_running_port(&state, id) {
+                } else if let Some(emu_port) = resolve_running_port_async(&state, id).await {
                     match send_fast_input_async(&state, id, emu_port, &cmd).await {
                         Ok(engine) => {
                             write_simple_resp(
@@ -3315,7 +3782,7 @@ async fn handle_http_stream(
 
             if let Some(id) = path.strip_prefix("/text/") {
                 let raw = String::from_utf8_lossy(&req.body).to_string();
-                if let Some(emu_port) = resolve_running_port(&state, id) {
+                if let Some(emu_port) = resolve_running_port_async(&state, id).await {
                     match send_fast_text_async(&state, id, emu_port, &raw).await {
                         Ok(engine) => {
                             write_simple_resp(
@@ -3377,7 +3844,10 @@ async fn handle_http_stream(
             .unwrap_or(1200)
             .clamp(480, 2400);
 
-        let Ok(dev) = state.device(&id) else {
+        let st_lookup = state.clone();
+        let id_lookup = id.clone();
+        let dev_res = tokio::task::spawn_blocking(move || st_lookup.device(&id_lookup)).await;
+        let Ok(Ok(dev)) = dev_res else {
             write_simple_resp(&mut socket, "404 Not Found", "", None, false).await?;
             return Ok(());
         };
@@ -3386,26 +3856,30 @@ async fn handle_http_stream(
             return Ok(());
         }
 
-        let (init_w, init_h) =
-            read_avd_lcd_size(&state.device_store.devices_dir, &id).unwrap_or((0, 0));
-        set_active_device_dims(&id, dev.port, init_w, init_h);
-
-        // Wake ADB server if direct TCP is down (skip when gRPC discovery is already present).
-        if discover_emulator_grpc(dev.port).is_none()
-            && TcpStream::connect_timeout(
-                &SocketAddr::from(ADB_SERVER_ADDR),
-                Duration::from_millis(300),
-            )
-            .is_err()
-        {
-            if let Ok(sdk) = state.sdk() {
-                let _ = crate::emulator::adb(&sdk, &["start-server"], 5);
+        // Offload blocking config.ini read + optional ADB server wake so active streams never stall.
+        let st_init = state.clone();
+        let id_init = id.clone();
+        let dev_port = dev.port;
+        let _ = tokio::task::spawn_blocking(move || {
+            let (init_w, init_h) =
+                read_avd_lcd_size(&st_init.device_store.devices_dir, &id_init).unwrap_or((0, 0));
+            set_active_device_dims(&id_init, dev_port, init_w, init_h);
+            if discover_emulator_grpc(dev_port).is_none()
+                && TcpStream::connect_timeout(
+                    &SocketAddr::from(ADB_SERVER_ADDR),
+                    Duration::from_millis(300),
+                )
+                .is_err()
+            {
+                if let Ok(sdk) = st_init.sdk() {
+                    let _ = crate::emulator::adb(&sdk, &["start-server"], 5);
+                }
             }
-        }
+        })
+        .await;
 
         let headers = "HTTP/1.1 200 OK\r\nContent-Type: application/octet-stream\r\nTransfer-Encoding: chunked\r\nCache-Control: no-store, no-cache\r\nAccess-Control-Allow-Origin: *\r\nConnection: keep-alive\r\n\r\n";
         socket.write_all(headers.as_bytes()).await?;
-        socket.flush().await?;
 
         let Some((hub, _sub_guard)) =
             get_or_start_hub(state.clone(), &id, dev.port, codec_pref, max_dim).await

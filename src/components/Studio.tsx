@@ -66,8 +66,15 @@ function usePoll<T>(fn: () => Promise<T>, interval: number, deps: unknown[]) {
   const [error, fail] = useState("");
   useEffect(() => {
     let done = false,
-      timer = 0;
+      timer = 0,
+      inFlight = false;
     async function tick() {
+      if (done || inFlight) return;
+      if (interval && document.hidden) {
+        timer = window.setTimeout(tick, interval);
+        return;
+      }
+      inFlight = true;
       try {
         const next = await fn();
         if (!done) {
@@ -76,20 +83,48 @@ function usePoll<T>(fn: () => Promise<T>, interval: number, deps: unknown[]) {
         }
       } catch (e) {
         if (!done) fail(String(e));
+      } finally {
+        inFlight = false;
       }
       if (!done && interval) timer = window.setTimeout(tick, interval);
     }
+    const onVisChange = () => {
+      if (!done && interval && !document.hidden) {
+        clearTimeout(timer);
+        void tick();
+      }
+    };
+    if (interval) document.addEventListener("visibilitychange", onVisChange);
     set(undefined);
-    tick();
+    void tick();
     return () => {
       done = true;
       clearTimeout(timer);
+      if (interval) document.removeEventListener("visibilitychange", onVisChange);
     };
   }, deps);
   return [value, error] as const;
 }
 
 const STREAM_FPS = 60;
+const ANDROID_META_CTRL_ON = 4096;
+
+type QueuedInputItem = {
+  kind: "input" | "text";
+  payload: string;
+  reportErr?: boolean;
+  measure?: boolean;
+};
+
+type PendingScroll = {
+  x: number;
+  y: number;
+  w: number;
+  h: number;
+  hs: number;
+  vs: number;
+  fallbackCmd?: string;
+};
 
 export function Screen({
   id,
@@ -106,6 +141,9 @@ export function Screen({
 }) {
   const rate = STREAM_FPS;
   const [paused, setPaused] = useState(false);
+  const [tabHidden, setTabHidden] = useState(() =>
+    typeof document !== "undefined" ? document.hidden : false,
+  );
   const [zoomFull, setZoomFull] = useState(false);
   const [inputOpen, setInputOpen] = useState(false);
   const [inputMode, setInputMode] = useState<"text" | "url">("text");
@@ -128,10 +166,9 @@ export function Screen({
   const chassisRef = useRef<HTMLDivElement>(null);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const streamEndpointRef = useRef<{ url: string; token: string } | null>(null);
-  const inputQueueRef = useRef<
-    Array<{ cmd: string; reportErr?: boolean; measure?: boolean }>
-  >([]);
+  const inputQueueRef = useRef<QueuedInputItem[]>([]);
   const pendingMoveRef = useRef<string | null>(null);
+  const pendingScrollRef = useRef<PendingScroll | null>(null);
   const inputPumpActiveRef = useRef(false);
   const activeDeviceIdRef = useRef(id);
   activeDeviceIdRef.current = id;
@@ -139,11 +176,34 @@ export function Screen({
   onTelemetryRef.current = onTelemetry;
   const angle = useRef(0);
   const start = useRef([0, 0]);
+  const lastDragPt = useRef<[number, number, number, number] | null>(null);
   const dragging = useRef(false);
   const lastMoveAt = useRef(0);
   const lastWheelAt = useRef(0);
+  const scrollFlushTimerRef = useRef<number | null>(null);
   const lastFrame = useRef<string | undefined>(undefined);
   const dimsRef = useRef<{ w: number; h: number } | null>(null);
+
+  // Automatically suspend streaming when the window/tab is hidden so minimized or occluded
+  // windows consume 0% CPU/GPU and 0 MB/s bandwidth, resuming immediately on focus.
+  useEffect(() => {
+    let hideTimer = 0;
+    const onVisChange = () => {
+      clearTimeout(hideTimer);
+      if (document.hidden) {
+        hideTimer = window.setTimeout(() => setTabHidden(true), 120);
+      } else {
+        setTabHidden(false);
+      }
+    };
+    document.addEventListener("visibilitychange", onVisChange);
+    return () => {
+      clearTimeout(hideTimer);
+      document.removeEventListener("visibilitychange", onVisChange);
+    };
+  }, []);
+
+  const streamPaused = paused || tabHidden;
 
   // Primary path: Host GPU gRPC 60 FPS (`SLGR`) -> tuned scrcpy v5.2 H.264 (`SLH2`) ->
   // direct ADB raw (`SLTH`) -> PNG polling fallback, rendered via zero-copy WebGL2 GPU texture.
@@ -151,6 +211,11 @@ export function Screen({
     streamEndpointRef.current = null;
     inputQueueRef.current = [];
     pendingMoveRef.current = null;
+    pendingScrollRef.current = null;
+    if (scrollFlushTimerRef.current !== null) {
+      clearTimeout(scrollFlushTimerRef.current);
+      scrollFlushTimerRef.current = null;
+    }
     dimsRef.current = null;
     setDims(null);
     setUseFallbackPng(false);
@@ -166,7 +231,7 @@ export function Screen({
   }, [id]);
 
   useEffect(() => {
-    if (paused || useFallbackPng) return;
+    if (streamPaused || useFallbackPng) return;
     let cancelled = false;
     let activeAbort: AbortController | null = null;
     const decoderBox: { current: VideoDecoder | null } = { current: null };
@@ -193,6 +258,9 @@ export function Screen({
     let emaLatency = 0;
     let readyNotified = false;
     let currentEngine: StreamEngine | null = null;
+    let lastReportedFps = -1;
+    let lastReportedLat = -1;
+    let lastReportedIdle: boolean | null = null;
 
     const getPresenter = (): GpuFramePresenter | null => {
       const canvas = canvasRef.current;
@@ -247,7 +315,11 @@ export function Screen({
         setStreamReady(true);
         setStreamError("");
         setReconnecting(false);
-        if (emaLatency > 0) setLatencyMs(Math.max(1, Math.round(emaLatency)));
+        if (emaLatency > 0) {
+          const rounded = Math.max(1, Math.round(emaLatency));
+          lastReportedLat = rounded;
+          setLatencyMs(rounded);
+        }
       }
     };
 
@@ -315,8 +387,7 @@ export function Screen({
       }
     };
 
-    // Prune 1-second sliding window every 250ms so FPS & Idle state update smoothly
-    // with minimal React re-renders (max 4 Hz) even at 60 FPS streaming.
+    // Prune 1-second sliding window every 350ms and only commit React state on actual changes.
     const telemetryTimer = window.setInterval(() => {
       if (cancelled || !readyNotified) return;
       const now = performance.now();
@@ -326,12 +397,23 @@ export function Screen({
       if (trim > 0) frameTimes.splice(0, trim);
 
       const isIdle = lastFrameAt > 0 && now - lastFrameAt > 750;
-      setStreamIdle(isIdle);
-      setLiveFps(frameTimes.length);
-      if (emaLatency > 0) {
-        setLatencyMs(Math.max(1, Math.round(emaLatency)));
+      if (isIdle !== lastReportedIdle) {
+        lastReportedIdle = isIdle;
+        setStreamIdle(isIdle);
       }
-    }, 250);
+      const nextFps = frameTimes.length;
+      if (nextFps !== lastReportedFps) {
+        lastReportedFps = nextFps;
+        setLiveFps(nextFps);
+      }
+      if (emaLatency > 0) {
+        const nextLat = Math.max(1, Math.round(emaLatency));
+        if (nextLat !== lastReportedLat) {
+          lastReportedLat = nextLat;
+          setLatencyMs(nextLat);
+        }
+      }
+    }, 350);
 
     const extractAvcCodec = (spsPps: Uint8Array): string => {
       for (let i = 0; i + 7 < spsPps.length; i++) {
@@ -374,7 +456,7 @@ export function Screen({
 
       const hasWebCodecs =
         typeof VideoDecoder !== "undefined" && typeof EncodedVideoChunk !== "undefined";
-      const maxDim = compact ? 720 : zoomFull ? 2400 : 1200;
+      const maxDim = compact ? 640 : zoomFull ? 2400 : 960;
       const codec = hasWebCodecs ? "auto" : "raw";
       const streamUrl = `${info.url}/stream/${encodeURIComponent(id)}?codec=${codec}&max=${maxDim}&token=${encodeURIComponent(info.token)}`;
 
@@ -391,7 +473,9 @@ export function Screen({
             throw new Error(`Stream HTTP ${res.status}`);
           }
           const reader = res.body.getReader();
-          let buf = new Uint8Array(4 * 1024 * 1024);
+          // 3 MiB ring buffer + cached DataView fits 432x960 SLGR frames (~1.66 MiB) with minimal RAM.
+          let buf = new Uint8Array(3 * 1024 * 1024);
+          let bufView = new DataView(buf.buffer);
           let bufHead = 0;
           let bufTail = 0;
 
@@ -400,6 +484,7 @@ export function Screen({
           let needKeyFrame = true;
           let chunkSeq = 1;
           const decodeStartMap = new Map<number, number>();
+          let sliceStart = performance.now();
 
           const appendChunk = (chunk: Uint8Array) => {
             const avail = bufTail - bufHead;
@@ -418,6 +503,7 @@ export function Screen({
                 );
                 if (avail > 0) next.set(buf.subarray(bufHead, bufTail), 0);
                 buf = next;
+                bufView = new DataView(buf.buffer);
                 bufHead = 0;
                 bufTail = avail;
               }
@@ -520,12 +606,12 @@ export function Screen({
               const isH264 = b2 === 0x48 && b3 === 0x32;
               const isGrpc = b2 === 0x47 && b3 === 0x52;
 
-              const view = new DataView(buf.buffer, buf.byteOffset + bufHead, 24);
-              const f1 = view.getUint32(4, true);
-              const f2 = view.getUint32(8, true);
-              const f3 = view.getUint32(12, true);
-              const f4 = view.getUint32(16, true);
-              const payloadLen = view.getUint32(20, true);
+              const hdrOff = buf.byteOffset + bufHead;
+              const f1 = bufView.getUint32(hdrOff + 4, true);
+              const f2 = bufView.getUint32(hdrOff + 8, true);
+              const f3 = bufView.getUint32(hdrOff + 12, true);
+              const f4 = bufView.getUint32(hdrOff + 16, true);
+              const payloadLen = bufView.getUint32(hdrOff + 20, true);
               const totalLen = 24 + payloadLen;
               if (bufTail - bufHead < totalLen) break;
 
@@ -631,6 +717,13 @@ export function Screen({
               bufHead = 0;
               bufTail = 0;
             }
+
+            // Cooperative macrotask yield so buffered TCP microtask storms never starve UI
+            // pointer/keyboard events or trigger WebView "Page Unresponsive" warnings.
+            if (performance.now() - sliceStart >= 6) {
+              await new Promise((r) => window.setTimeout(r, 0));
+              sliceStart = performance.now();
+            }
           }
         } catch (e) {
           if (cancelled || abort.signal.aborted) break;
@@ -662,7 +755,7 @@ export function Screen({
         presenterCanvas = null;
       }
     };
-  }, [id, rate, paused, compact, zoomFull, useFallbackPng]);
+  }, [id, rate, streamPaused, compact, zoomFull, useFallbackPng]);
 
   // Fallback path: PNG polling (used in Playwright mock tests or if stream unavailable).
   const [polledFrame, pngError] = usePoll(
@@ -673,8 +766,8 @@ export function Screen({
       setLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
       return f;
     },
-    paused || !useFallbackPng ? 0 : Math.max(16, Math.round(1000 / rate)),
-    [id, rate, paused, useFallbackPng],
+    streamPaused || !useFallbackPng ? 0 : Math.max(16, Math.round(1000 / rate)),
+    [id, rate, streamPaused, useFallbackPng],
   );
 
   if (polledFrame) lastFrame.current = polledFrame;
@@ -745,6 +838,37 @@ export function Screen({
     return "ipc";
   };
 
+  const dispatchTextNow = async (
+    targetId: string,
+    raw: string,
+  ): Promise<string | null> => {
+    const ep = streamEndpointRef.current;
+    if (ep) {
+      try {
+        const res = await fetch(
+          `${ep.url}/text/${encodeURIComponent(targetId)}?token=${encodeURIComponent(ep.token)}`,
+          {
+            method: "POST",
+            body: raw,
+          },
+        );
+        if (res.ok) {
+          return res.headers.get("X-Input-Engine") || "direct";
+        }
+        if (res.status === 400) {
+          throw new Error((await res.text()) || "Invalid text");
+        }
+      } catch (err) {
+        if (err instanceof Error && err.message === "Invalid text") {
+          throw err;
+        }
+        // Fall through to Tauri IPC.
+      }
+    }
+    await studio("input_text", targetId, raw);
+    return "ipc";
+  };
+
   const pumpInputQueue = async () => {
     if (inputPumpActiveRef.current) return;
     inputPumpActiveRef.current = true;
@@ -752,14 +876,25 @@ export function Screen({
       while (true) {
         let item = inputQueueRef.current.shift();
         if (!item && pendingMoveRef.current !== null) {
-          item = { cmd: pendingMoveRef.current, measure: false };
+          item = { kind: "input", payload: pendingMoveRef.current, measure: false };
           pendingMoveRef.current = null;
+        }
+        if (!item && pendingScrollRef.current !== null) {
+          const sc = pendingScrollRef.current;
+          pendingScrollRef.current = null;
+          const cmd =
+            sc.fallbackCmd ??
+            `scroll ${sc.x} ${sc.y} ${sc.w} ${sc.h} ${sc.hs.toFixed(3)} ${sc.vs.toFixed(3)}`;
+          item = { kind: "input", payload: cmd, measure: false };
         }
         if (!item) break;
         const targetId = activeDeviceIdRef.current;
         const t0 = performance.now();
         try {
-          const eng = await dispatchInputNow(targetId, item.cmd);
+          const eng =
+            item.kind === "text"
+              ? await dispatchTextNow(targetId, item.payload)
+              : await dispatchInputNow(targetId, item.payload);
           if (item.measure && activeDeviceIdRef.current === targetId) {
             const rtt = Math.max(1, Math.round(performance.now() - t0));
             setInputLatencyMs(rtt);
@@ -771,7 +906,11 @@ export function Screen({
       }
     } finally {
       inputPumpActiveRef.current = false;
-      if (inputQueueRef.current.length > 0 || pendingMoveRef.current !== null) {
+      if (
+        inputQueueRef.current.length > 0 ||
+        pendingMoveRef.current !== null ||
+        pendingScrollRef.current !== null
+      ) {
         void pumpInputQueue();
       }
     }
@@ -788,27 +927,52 @@ export function Screen({
       void pumpInputQueue();
       return;
     }
-    if (kind === "down") {
-      // Drop any orphaned move from a cancelled drag before starting a fresh contact.
+    if (kind === "down" || kind === "tap") {
+      // Drop stale move/scroll backlogs immediately so taps & clicks execute right away.
       pendingMoveRef.current = null;
-      inputQueueRef.current.push({ cmd, reportErr, measure: true });
+      pendingScrollRef.current = null;
+      if (scrollFlushTimerRef.current !== null) {
+        clearTimeout(scrollFlushTimerRef.current);
+        scrollFlushTimerRef.current = null;
+      }
+      inputQueueRef.current.push({ kind: "input", payload: cmd, reportErr, measure: true });
     } else if (kind === "up") {
       // Flush final drag position strictly BEFORE finger-up so drags never lose their endpoint.
       if (pendingMoveRef.current !== null) {
         inputQueueRef.current.push({
-          cmd: pendingMoveRef.current,
+          kind: "input",
+          payload: pendingMoveRef.current,
           reportErr: false,
           measure: false,
         });
         pendingMoveRef.current = null;
       }
-      inputQueueRef.current.push({ cmd, reportErr, measure: true });
+      inputQueueRef.current.push({ kind: "input", payload: cmd, reportErr, measure: true });
     } else {
       inputQueueRef.current.push({
-        cmd,
+        kind: "input",
+        payload: cmd,
         reportErr,
         measure: kind !== "scroll",
       });
+    }
+    void pumpInputQueue();
+  };
+
+  // Enqueue text strictly in FIFO order alongside keys & touch events, coalescing consecutive
+  // printable characters into one batched request while another input is in flight.
+  const enqueueText = (raw: string, reportErr = true) => {
+    if (!raw) return;
+    const q = inputQueueRef.current;
+    const tail = q[q.length - 1];
+    if (
+      tail &&
+      tail.kind === "text" &&
+      tail.payload.length + raw.length <= 280
+    ) {
+      tail.payload += raw;
+    } else {
+      q.push({ kind: "text", payload: raw, reportErr, measure: true });
     }
     void pumpInputQueue();
   };
@@ -817,30 +981,12 @@ export function Screen({
 
   const sendTextFast = async (raw: string) => {
     const targetId = activeDeviceIdRef.current;
-    const ep = streamEndpointRef.current;
     const t0 = performance.now();
-    if (ep) {
-      try {
-        const res = await fetch(
-          `${ep.url}/text/${encodeURIComponent(targetId)}?token=${encodeURIComponent(ep.token)}`,
-          {
-            method: "POST",
-            body: raw,
-          },
-        );
-        if (res.ok) {
-          const rtt = Math.max(1, Math.round(performance.now() - t0));
-          setInputLatencyMs(rtt);
-          const eng = res.headers.get("X-Input-Engine");
-          if (eng) setInputEngine(eng);
-          return;
-        }
-      } catch {
-        // Fall through to Tauri IPC.
-      }
+    const eng = await dispatchTextNow(targetId, raw);
+    if (activeDeviceIdRef.current === targetId) {
+      setInputLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
+      if (eng) setInputEngine(eng);
     }
-    await studio("input_text", targetId, raw);
-    setInputLatencyMs(Math.max(1, Math.round(performance.now() - t0)));
   };
 
   const takeShot = async () => {
@@ -853,6 +999,14 @@ export function Screen({
   };
 
   const rotateScreen = () => {
+    // Keep rotation state synced with observed landscape/portrait orientation.
+    if (dimsRef.current) {
+      const isLandscape = dimsRef.current.w > dimsRef.current.h;
+      const curLandscape = angle.current % 2 === 1;
+      if (isLandscape !== curLandscape) {
+        angle.current = isLandscape ? 1 : 0;
+      }
+    }
     invoke("adb_shell", {
       id,
       cmd: "wm user-rotation lock " + (angle.current = (angle.current + 1) % 4),
@@ -925,6 +1079,7 @@ export function Screen({
     if (!pt.inside) return;
     e.currentTarget.setPointerCapture(e.pointerId);
     start.current = [pt.x, pt.y];
+    lastDragPt.current = [pt.x, pt.y, pt.w, pt.h];
     dragging.current = true;
     lastMoveAt.current = performance.now();
     placeRipple(e.clientX, e.clientY, e.currentTarget.getBoundingClientRect());
@@ -937,6 +1092,7 @@ export function Screen({
     if (now - lastMoveAt.current < 8) return;
     lastMoveAt.current = now;
     const pt = mapPointer(e);
+    lastDragPt.current = [pt.x, pt.y, pt.w, pt.h];
     enqueueInput("move", `move ${pt.x} ${pt.y} ${pt.w} ${pt.h}`);
   };
 
@@ -947,23 +1103,67 @@ export function Screen({
       e.currentTarget.releasePointerCapture(e.pointerId);
     } catch {}
     const pt = mapPointer(e);
+    lastDragPt.current = null;
     const [ax, ay] = start.current;
     enqueueInput("up", `up ${pt.x} ${pt.y} ${pt.w} ${pt.h} ${ax} ${ay}`);
   };
 
+  // Release stuck touch contact if the window loses focus mid-drag (e.g. Alt-Tab).
+  useEffect(() => {
+    const onBlur = () => {
+      if (!dragging.current) return;
+      dragging.current = false;
+      const last = lastDragPt.current;
+      lastDragPt.current = null;
+      if (last) {
+        const [x, y, w, h] = last;
+        const [ax, ay] = start.current;
+        enqueueInput("up", `up ${x} ${y} ${w} ${h} ${ax} ${ay}`);
+      }
+    };
+    window.addEventListener("blur", onBlur);
+    return () => {
+      window.removeEventListener("blur", onBlur);
+      if (scrollFlushTimerRef.current !== null) {
+        clearTimeout(scrollFlushTimerRef.current);
+        scrollFlushTimerRef.current = null;
+      }
+    };
+  }, []);
+
   const handleWheel = (e: React.WheelEvent<HTMLElement>) => {
     if (!isLive) return;
-    const now = performance.now();
     const pt = mapPointer(e);
     if (!pt.inside) return;
     if (!useFallbackPng) {
-      if (now - lastWheelAt.current < 16) return;
-      lastWheelAt.current = now;
-      const hs = e.deltaX === 0 ? 0 : e.deltaX > 0 ? -0.5 : 0.5;
-      const vs = e.deltaY === 0 ? 0 : e.deltaY > 0 ? -0.5 : 0.5;
-      enqueueInput("scroll", `scroll ${pt.x} ${pt.y} ${pt.w} ${pt.h} ${hs} ${vs}`);
+      const normDelta = (d: number) => {
+        if (d === 0) return 0;
+        const mag = Math.max(0.2, Math.min(1.0, Math.abs(d) / 240));
+        return d > 0 ? -mag : mag;
+      };
+      const hs = normDelta(e.deltaX);
+      const vs = normDelta(e.deltaY);
+      if (hs === 0 && vs === 0) return;
+      const prev = pendingScrollRef.current;
+      if (prev && !prev.fallbackCmd) {
+        prev.x = pt.x;
+        prev.y = pt.y;
+        prev.w = pt.w;
+        prev.h = pt.h;
+        prev.hs = Math.max(-1, Math.min(1, prev.hs + hs));
+        prev.vs = Math.max(-1, Math.min(1, prev.vs + vs));
+      } else {
+        pendingScrollRef.current = { x: pt.x, y: pt.y, w: pt.w, h: pt.h, hs, vs };
+      }
+      if (!inputPumpActiveRef.current && scrollFlushTimerRef.current === null) {
+        scrollFlushTimerRef.current = window.setTimeout(() => {
+          scrollFlushTimerRef.current = null;
+          void pumpInputQueue();
+        }, 22);
+      }
       return;
     }
+    const now = performance.now();
     if (now - lastWheelAt.current < 90) return;
     lastWheelAt.current = now;
     const delta = Math.round(Math.min(pt.h * 0.25, Math.max(120, Math.abs(e.deltaY) * 2.4)));
@@ -971,7 +1171,16 @@ export function Screen({
       e.deltaY > 0
         ? Math.max(20, pt.y - delta)
         : Math.min(pt.h - 20, pt.y + delta);
-    enqueueInput("scroll", `swipe ${pt.x} ${pt.y} ${pt.x} ${y2} 110`);
+    pendingScrollRef.current = {
+      x: pt.x,
+      y: pt.y,
+      w: pt.w,
+      h: pt.h,
+      hs: 0,
+      vs: 0,
+      fallbackCmd: `swipe ${pt.x} ${pt.y} ${pt.x} ${y2} 110`,
+    };
+    void pumpInputQueue();
   };
 
   const dispatchKey = (e: KeyboardEvent | React.KeyboardEvent) => {
@@ -984,19 +1193,51 @@ export function Screen({
     }
     if ("isComposing" in e && e.isComposing) return;
 
-    // Ctrl+V / Cmd+V pastes clipboard text straight into the active Android field
-    if ((e.ctrlKey || e.metaKey) && !e.altKey && e.key.toLowerCase() === "v") {
-      e.preventDefault();
-      navigator.clipboard
-        ?.readText()
-        .then((txt) => {
-          const clean = txt.replace(/[\r\n]+/g, " ");
-          if (clean) {
-            sendTextFast(clean).catch((err) => notify(err, "error"));
-          }
-        })
-        .catch(() => {});
-      return;
+    // Ctrl/Cmd clipboard & edit shortcuts forwarded directly to the active Android field
+    if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+      const lower = e.key.toLowerCase();
+      if (lower === "v") {
+        e.preventDefault();
+        navigator.clipboard
+          ?.readText()
+          .then((txt) => {
+            const clean = txt.replace(/[\r\n]+/g, " ");
+            if (clean) enqueueText(clean, true);
+          })
+          .catch(() => {});
+        return;
+      }
+      if (lower === "a") {
+        e.preventDefault();
+        sendInput(`keycombo KEYCODE_A ${ANDROID_META_CTRL_ON}`);
+        return;
+      }
+      if (lower === "c") {
+        e.preventDefault();
+        sendInput(`keycombo KEYCODE_C ${ANDROID_META_CTRL_ON}`);
+        window.setTimeout(() => {
+          invoke<string>("clipboard_sync", {
+            id: activeDeviceIdRef.current,
+            direction: "get",
+            text: null,
+          })
+            .then((txt) => {
+              if (txt) navigator.clipboard?.writeText(txt).catch(() => {});
+            })
+            .catch(() => {});
+        }, 120);
+        return;
+      }
+      if (lower === "x") {
+        e.preventDefault();
+        sendInput(`keycombo KEYCODE_X ${ANDROID_META_CTRL_ON}`);
+        return;
+      }
+      if (lower === "z") {
+        e.preventDefault();
+        sendInput(`keycombo KEYCODE_Z ${ANDROID_META_CTRL_ON}`);
+        return;
+      }
     }
 
     const code: Record<string, string> = {
@@ -1023,13 +1264,14 @@ export function Screen({
     }
 
     // All printable characters (uppercase A-Z, lowercase a-z, 0-9, @, symbols, and Unicode via Shift/AltGr/IME)
+    // queued in strict FIFO order alongside navigation keys & touch events.
     if (!e.metaKey && (!e.ctrlKey || e.altKey)) {
       const chars = Array.from(e.key);
       if (chars.length === 1) {
         const cp = chars[0].codePointAt(0) ?? 0;
         if (cp >= 0x21 && cp !== 0x7f) {
           e.preventDefault();
-          sendTextFast(chars[0]).catch((err) => notify(err, "error"));
+          enqueueText(chars[0], true);
         }
       }
     }
@@ -1263,6 +1505,7 @@ export function Screen({
                   onPointerMove={handleCanvasPointerMove}
                   onPointerUp={handleCanvasPointerUp}
                   onPointerCancel={handleCanvasPointerUp}
+                  onLostPointerCapture={handleCanvasPointerUp}
                   onWheel={handleWheel}
                 />
                 {ripple && (
@@ -1694,8 +1937,9 @@ export function Manage({
 
   const curRam = parseNumericIni(current?.["hw.ramSize"]);
   const gpuOff = current?.["hw.gpu.enabled"] === "no";
-  const needsOptimize =
-    current && ((curRam > 0 && curRam < 2048) || gpuOff);
+  const highRam = curRam > 3072;
+  const lowRam = curRam > 0 && curRam < 2048;
+  const needsOptimize = current && (lowRam || highRam || gpuOff);
 
   const setHwNumber = (key: string, raw: string) => {
     edit((prev) => {
@@ -1764,9 +2008,9 @@ export function Manage({
           <h3>{"Hardware & Performance"}</h3>
           <div className="preset-strip">
             {[
-              { label: "Light 2GB", ram: 2048, cpu: 2, gpu: "auto" },
-              { label: "Balanced 4GB", ram: 4096, cpu: 4, gpu: "auto" },
-              { label: "Fast 6GB", ram: 6144, cpu: 6, gpu: "host" },
+              { label: "Lean 2GB", ram: 2048, cpu: 2, gpu: "auto" },
+              { label: "Balanced 2.5GB", ram: 2560, cpu: 2, gpu: "auto" },
+              { label: "Heavy 4GB", ram: 4096, cpu: 4, gpu: "host" },
             ].map((p) => (
               <button
                 key={p.label}
@@ -1792,10 +2036,9 @@ export function Manage({
             <span className="health-banner-text">
               <AlertTriangle />
               <span>
-                Low performance config detected (
-                {curRam > 0 && curRam < 2048 ? `RAM ${curRam} MB` : ""}
-                {curRam > 0 && curRam < 2048 && gpuOff ? ", " : ""}
-                {gpuOff ? "GPU disabled" : ""}) — can cause slow boot or unresponsiveness.
+                {highRam
+                  ? `High RAM config (${curRam} MB uses ~${((curRam + 900) / 1024).toFixed(1)} GB host RAM)${gpuOff ? ", GPU disabled" : ""} — optimize to lean RAM & fast GPU.`
+                  : `Low performance config detected (${lowRam ? `RAM ${curRam} MB` : ""}${lowRam && gpuOff ? ", " : ""}${gpuOff ? "GPU disabled" : ""}) — can cause slow boot or unresponsiveness.`}
               </span>
             </span>
             <button

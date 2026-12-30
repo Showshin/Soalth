@@ -16,6 +16,7 @@ export class GpuFramePresenter {
   private ctx2d: CanvasRenderingContext2D | null = null;
   private imgData: ImageData | null = null;
   private onContextLost: ((e: Event) => void) | null = null;
+  private onContextRestored: (() => void) | null = null;
 
   constructor(canvas: HTMLCanvasElement) {
     this.canvas = canvas;
@@ -32,9 +33,8 @@ export class GpuFramePresenter {
         antialias: false,
         depth: false,
         stencil: false,
-        preserveDrawingBuffer: false,
-        powerPreference: "high-performance",
-        desynchronized: true,
+        preserveDrawingBuffer: true,
+        powerPreference: "default",
       }) as WebGL2RenderingContext | null;
     } catch {
       gl = null;
@@ -124,13 +124,24 @@ export class GpuFramePresenter {
     const texLoc = gl.getUniformLocation(prog, "u_tex");
     if (texLoc) gl.uniform1i(texLoc, 0);
 
-    this.onContextLost = (e: Event) => {
-      e.preventDefault();
-      this.gl = null;
-      this.texW = 0;
-      this.texH = 0;
-    };
-    this.canvas.addEventListener("webglcontextlost", this.onContextLost);
+    if (!this.onContextLost) {
+      this.onContextLost = (e: Event) => {
+        e.preventDefault();
+        this.gl = null;
+        this.texW = 0;
+        this.texH = 0;
+      };
+      this.canvas.addEventListener("webglcontextlost", this.onContextLost);
+    }
+    if (!this.onContextRestored) {
+      this.onContextRestored = () => {
+        this.initWebGL2();
+      };
+      this.canvas.addEventListener(
+        "webglcontextrestored",
+        this.onContextRestored,
+      );
+    }
 
     this.gl = gl;
     this.program = prog;
@@ -230,6 +241,13 @@ export class GpuFramePresenter {
     if (this.onContextLost) {
       this.canvas.removeEventListener("webglcontextlost", this.onContextLost);
       this.onContextLost = null;
+    }
+    if (this.onContextRestored) {
+      this.canvas.removeEventListener(
+        "webglcontextrestored",
+        this.onContextRestored,
+      );
+      this.onContextRestored = null;
     }
     if (this.gl) {
       try {
